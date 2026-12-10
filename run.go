@@ -108,7 +108,7 @@ func serve(ctx context.Context, c Config) error {
 		locked(&mu, func() { s.FromPeer(d, from, time.Now()) })
 	})
 	go read(wg, func(d []byte, _ netip.AddrPort) {
-		locked(&mu, func() { s.FromLocal(d) })
+		locked(&mu, func() { s.FromLocal(d, time.Now()) })
 	})
 	log.Printf("server ready on udp port %d, tunnel address %s", c.Listen, c.address())
 	every(ctx, 100*time.Millisecond, func(now time.Time) {

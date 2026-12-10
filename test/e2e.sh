@@ -82,6 +82,7 @@ L=$(loss -c 200 -i 0.05)
 echo "loss while cutting over: $L%"
 sleep 3
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "did not recover from losing the direct path"
+[ "$(loss -c 20 -i 0.1 -s 1332)" = 0 ] || fail "large packets do not get through without the direct path"
 status | head -2
 s iptables -F INPUT
 
@@ -91,13 +92,19 @@ L=$(loss -c 200 -i 0.05)
 echo "loss while cutting over: $L%"
 sleep 5
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "did not recover from losing a node"
+[ "$(loss -c 20 -i 0.1 -s 1332)" = 0 ] || fail "large packets do not get through without that node"
 status | head -2
 c iptables -F OUTPUT
 
-echo "== 6. after 70 quiet seconds large packets go single"
-sleep 75
-status | sed -n 2p
-status | grep -q 'one path' || fail "still mirroring on a clean link"
+echo "== 6. an idle link is nearly silent"
+sleep 60
+sent() { c cat /sys/class/net/nic0/statistics/tx_packets; }
+BEFORE=$(sent)
+sleep 60
+N=$(($(sent) - BEFORE))
+echo "the client sent $N packets in an idle minute"
+[ "$N" -lt 200 ] || fail "too chatty when idle"
+[ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after being idle"
 
 echo "== 7. editing the config takes effect by itself"
 paths() { status_all | grep -cE '(direct|HK 1|SG 2)$'; }

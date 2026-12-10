@@ -10,17 +10,18 @@ import (
 
 // sim is a virtual network on a virtual clock: n paths with their own delay and loss.
 type sim struct {
-	now    time.Time
-	c      *Client
-	s      *Server
-	paths  []*Path
-	delay  []time.Duration
-	loss   []float64
-	queue  []event
-	rng    *rand.Rand
-	atSrv  int // datagrams delivered to the server's WireGuard
-	atCli  int
-	copies int // data packets the client has put on paths
+	now     time.Time
+	c       *Client
+	s       *Server
+	paths   []*Path
+	delay   []time.Duration
+	loss    []float64
+	queue   []event
+	rng     *rand.Rand
+	atSrv   int // datagrams delivered to the server's WireGuard
+	atCli   int
+	copies  int // data packets the client has put on paths
+	packets int // everything either end has put on paths
 }
 
 type event struct {
@@ -37,7 +38,7 @@ func newSim(t *testing.T, delays ...time.Duration) *sim {
 		p := &Path{Name: string(rune('A' + i)), Entry: string(rune('A' + i))}
 		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}), 1000)
 		p.Send = func(d []byte) {
-			if d[len(magic)] == kindData {
+			if d[0] != typeNote {
 				m.copies++
 			}
 			m.carry(i, func() { m.s.FromPeer(d, addr, m.now) })
@@ -59,6 +60,7 @@ func newSim(t *testing.T, delays ...time.Duration) *sim {
 }
 
 func (m *sim) carry(i int, do func()) {
+	m.packets++
 	if m.rng.Float64() < m.loss[i] {
 		return
 	}
@@ -85,75 +87,152 @@ func (m *sim) run(d time.Duration) {
 }
 
 // send pushes n datagrams each way and returns how many copies left the client.
-func (m *sim) send(n, size int) (copies int, up, down int) {
+func (m *sim) send(n, size int) (copies, up, down int) {
 	before := m.copies
 	srv, cli := m.atSrv, m.atCli
 	for range n {
 		m.c.FromLocal(make([]byte, size), m.now)
-		m.s.FromLocal(make([]byte, size))
+		m.s.FromLocal(make([]byte, size), m.now)
 		m.run(20 * time.Millisecond)
 	}
 	m.run(time.Second)
 	return m.copies - before, m.atSrv - srv, m.atCli - cli
 }
 
+// traffic keeps small and large datagrams flowing for a while.
+func (m *sim) traffic(d time.Duration) {
+	for end := m.now.Add(d); m.now.Before(end); {
+		m.c.FromLocal(make([]byte, 1200), m.now)
+		m.c.FromLocal(make([]byte, 100), m.now)
+		m.s.FromLocal(make([]byte, 1200), m.now)
+		m.run(50 * time.Millisecond)
+	}
+}
+
 const msec = time.Millisecond
+
+func (m *sim) using() []string {
+	st := m.c.Status()
+	got := []string{st.Primary, st.Secondary}
+	slices.Sort(got)
+	return got
+}
 
 func TestPicksTwoFastestPaths(t *testing.T) {
 	m := newSim(t, 180*msec, 150*msec, 60*msec, 70*msec)
 	m.run(40 * time.Second)
-	st := m.c.Status()
-	got := []string{st.Primary, st.Secondary}
-	slices.Sort(got)
-	if !slices.Equal(got, []string{"C", "D"}) {
+	if got := m.using(); !slices.Equal(got, []string{"C", "D"}) {
 		t.Fatalf("active = %v, want C and D", got)
 	}
 }
 
-func TestCleanLinkSendsLargeOnceAndSmallTwice(t *testing.T) {
+func TestSmallSentTwiceLargeOnce(t *testing.T) {
 	m := newSim(t, 60*msec, 70*msec, 90*msec)
-	m.run(2 * time.Minute)
-	if m.c.mirror {
-		t.Fatal("still mirroring on a clean link")
-	}
+	m.run(time.Minute)
 	if copies, up, _ := m.send(100, 1200); copies != 100 || up != 100 {
 		t.Fatalf("large: copies=%d delivered=%d, want 100 and 100", copies, up)
 	}
-	if copies, up, down := m.send(100, 100); copies != 200 || up != 200 || down != 200 {
+	if copies, up, down := m.send(100, smallMax); copies != 200 || up != 200 || down != 200 {
 		t.Fatalf("small: copies=%d up=%d down=%d, want 200 each", copies, up, down)
 	}
 }
 
-func TestLossOnPrimaryStartsMirroringThenRecovers(t *testing.T) {
-	m := newSim(t, 60*msec, 70*msec)
-	m.run(2 * time.Minute)
-	m.loss[0] = 0.3
-	m.run(15 * time.Second)
-	if !m.c.mirror {
-		t.Fatal("not mirroring with 30% loss on the primary")
+func TestIdleLinkIsNearlySilent(t *testing.T) {
+	var paths []time.Duration
+	for range 20 {
+		paths = append(paths, 60*msec)
 	}
-	_, up, down := m.send(200, 1200)
-	if up < 200 || down < 200 {
-		t.Fatalf("lost data despite a clean second path: up=%d down=%d", up, down)
-	}
-	m.loss[0] = 0
+	m := newSim(t, paths...)
+	m.run(time.Minute)
+	before := m.packets
 	m.run(5 * time.Minute)
-	if m.c.mirror {
-		t.Fatal("mirroring did not stop after the link healed")
+	// 4 probes and their answers every 30 s
+	if n := m.packets - before; n > 100 {
+		t.Fatalf("%d packets in 5 idle minutes with 20 paths", n)
+	}
+}
+
+func TestReceiptsMeasureDelayAndLoss(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec)
+	m.run(time.Minute)
+	m.loss[m.c.active[0].id], m.loss[m.c.active[1].id] = 0.1, 0.1
+	for _, p := range m.paths {
+		p.meter.samples = nil
+	}
+	m.traffic(30 * time.Second)
+	for _, p := range m.c.active {
+		rtts, bad := p.quality()
+		if len(rtts) < 20 || bad < 0.06 || bad > 0.15 {
+			t.Fatalf("%s: %d receipts, %.1f%% bad, want about 10%%", p.Name, len(rtts), bad*100)
+		}
+		if mid := rtts[len(rtts)/2]; mid < 55*msec || mid > 90*msec {
+			t.Fatalf("%s: round trip %s", p.Name, mid)
+		}
+	}
+}
+
+func TestLossyPathLosesTheLead(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec, 90*msec)
+	m.run(time.Minute)
+	lossy := m.c.active[0]
+	m.loss[lossy.id] = 0.3
+	m.traffic(20 * time.Second)
+	if m.c.active[0] == lossy {
+		t.Fatalf("%s still carries the large datagrams with 30%% loss", lossy.Name)
+	}
+	// and eventually it is dropped altogether
+	m.traffic(3 * time.Minute)
+	if m.c.isActive(lossy) {
+		t.Fatalf("%s still in use after minutes of 30%% loss", lossy.Name)
 	}
 }
 
 func TestDeadPathIsReplacedQuickly(t *testing.T) {
+	for i := range 2 {
+		m := newSim(t, 60*msec, 70*msec, 90*msec)
+		m.run(40 * time.Second)
+		m.traffic(5 * time.Second)
+		dead := m.c.active[i]
+		m.loss[dead.id] = 1
+		m.traffic(6 * time.Second)
+		if m.c.isActive(dead) {
+			t.Fatalf("dead path %s (slot %d) still active", dead.Name, i)
+		}
+		if _, up, down := m.send(50, 100); up < 50 || down < 50 {
+			t.Fatalf("data lost after swap: up=%d down=%d", up, down)
+		}
+	}
+}
+
+// with nothing but WireGuard's keepalive, a dead path is still found
+func TestDeadPathIsFoundWhenQuiet(t *testing.T) {
 	m := newSim(t, 60*msec, 70*msec, 90*msec)
 	m.run(40 * time.Second)
 	dead := m.c.active[0]
 	m.loss[dead.id] = 1
-	m.run(5 * time.Second)
+	for range 2 {
+		m.c.FromLocal(make([]byte, 32), m.now)
+		m.run(15 * time.Second)
+	}
 	if m.c.isActive(dead) {
 		t.Fatalf("dead path %s still active", dead.Name)
 	}
-	if _, up, down := m.send(50, 100); up < 50 || down < 50 {
-		t.Fatalf("data lost after swap: up=%d down=%d", up, down)
+}
+
+// one lost keepalive must not make a good path look dead
+func TestOneLostPacketIsNotDeath(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec, 90*msec)
+	m.run(40 * time.Second)
+	before := len(m.c.swaps)
+	for _, p := range m.c.active {
+		m.loss[p.id] = 1
+	}
+	m.c.FromLocal(make([]byte, 32), m.now)
+	m.run(500 * msec)
+	m.loss = make([]float64, 3)
+	m.run(20 * time.Second)
+	if len(m.c.swaps) != before {
+		t.Fatalf("swapped after a single loss: %v", m.c.swaps[before:])
 	}
 }
 
@@ -177,13 +256,54 @@ func TestSinglePathWorks(t *testing.T) {
 	}
 }
 
-func TestRejectsWrongKey(t *testing.T) {
-	a, b := codec{[]byte("a")}, codec{[]byte("b")}
-	pkt := a.pack(header{kind: kindData}, []byte("hi"))
-	if _, _, ok := b.unpack(pkt); ok {
-		t.Fatal("accepted a packet signed with another key")
+func TestRestartedClientIsFollowed(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec)
+	m.traffic(30 * time.Second)
+	c, _ := NewClient([]byte("test key"), m.paths, m.now)
+	c.Deliver = func([]byte) { m.atCli++ }
+	for _, p := range m.paths {
+		p.meter, p.noted, p.nextProbe = meter{}, time.Time{}, time.Time{}
 	}
-	if _, body, ok := a.unpack(pkt); !ok || string(body) != "hi" {
-		t.Fatal("round trip failed")
+	m.c = c
+	m.traffic(10 * time.Second)
+	if _, up, down := m.send(20, 100); up < 20 || down < 20 {
+		t.Fatalf("up=%d down=%d after restart", up, down)
+	}
+	for _, p := range c.active {
+		if _, bad := p.quality(); bad > 0.01 {
+			t.Fatalf("%s shows %.0f%% bad after a restart", p.Name, bad*100)
+		}
+	}
+}
+
+func TestPacketFormat(t *testing.T) {
+	a, b := codec{[]byte("a")}, codec{[]byte("b")}
+	if got := a.pack(3, 7, nil, []byte("hi")); len(got) != 4+2 {
+		t.Fatalf("a data packet adds %d bytes, want 4", len(got)-2)
+	}
+	n := &note{flags: flagReceipt, primary: 1, secondary: 2, epoch: 3, receipt: receipt{4, 5, 6, 7}}
+	pkt := a.pack(3, 7, n, []byte("hi"))
+	h, got, data, ok := a.unpack(pkt)
+	if !ok || h != (header{typeDataNote, 3, 7}) || *got != *n || string(data) != "hi" {
+		t.Fatalf("round trip: %v %v %q %v", h, got, data, ok)
+	}
+	if _, _, _, ok := b.unpack(pkt); ok {
+		t.Fatal("accepted a note signed with another key")
+	}
+	pkt[1] = 4 // moving a note to another path must break its signature
+	if _, _, _, ok := a.unpack(pkt); ok {
+		t.Fatal("accepted an altered header")
+	}
+}
+
+// unsigned data must not be able to redirect what the server sends
+func TestDataCannotMoveAPath(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec)
+	m.run(30 * time.Second)
+	id := m.c.active[0].id
+	was := m.s.paths[id].addr
+	m.s.FromPeer(m.s.codec.pack(id, 1, nil, []byte("x")), netip.MustParseAddrPort("192.0.2.66:6666"), m.now)
+	if m.s.paths[id].addr != was {
+		t.Fatalf("address moved to %s", m.s.paths[id].addr)
 	}
 }

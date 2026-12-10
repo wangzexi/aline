@@ -1,123 +1,153 @@
 // Package relay carries UDP datagrams (WireGuard) over the best two of many paths.
 //
-// The client probes every path all the time, picks two, and names them in the
-// header of everything it sends, so the server follows. The first of the two is
-// the primary. Small packets always go over both; large ones only over the
-// primary while it is clean, and over both as soon as it loses packets.
-// WireGuard drops the duplicate, so there is no dedup here.
+// Small packets go over both paths, so losing one path or one packet costs them
+// nothing. Large ones go over the better path only; if it turns bad, another takes
+// its place. WireGuard drops the duplicate, so there is no dedup here.
+//
+// Paths in use are measured by the data itself: every packet has a number, and
+// the receiver now and then says how far it got and how many arrived, riding on
+// data going the other way when there is any. Only paths not in use are probed.
+// The client picks the paths and tells the server which.
 package relay
 
 import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
-	"time"
 )
 
+// Every packet starts with four bytes: type, path, and the packet's number.
+//
+//	typeData      header, data
+//	typeDataNote  header, note, data
+//	typeNote      header, note
+//
+// Data is not signed: it is WireGuard, which rejects forgeries itself. A note
+// steers the tunnel, so it is.
 const (
-	magic      = "ALINE\x01"
-	fieldsLen  = 12
-	macLen     = 8
-	headerLen  = len(magic) + fieldsLen + macLen
-	smallMax   = 300  // packets up to this size are always sent twice
-	mirrorFlag = 0x80 // on the primary's path id: send large packets twice too
-	maxPaths   = 0x7f
+	headerLen = 4
 
-	kindProbe = 'P' // client to server, answered with an echo
-	kindEcho  = 'E'
-	kindData  = 'D'
+	typeData     = 0
+	typeDataNote = 1
+	typeNote     = 2
+
+	maxPaths = 128
+	smallMax = 600 // datagrams up to this size are sent twice
 )
 
 type header struct {
-	kind, path, primary, secondary byte
-	epoch                          uint32 // grows when the client changes its choice
-	seq                            uint32 // matches an echo to its probe
+	typ, path byte
+	seq       uint16
+}
+
+const (
+	flagProbe   = 1 // answer at once
+	flagReceipt = 2 // the receipt fields mean something
+
+	noteFields = 17
+	macLen     = 8
+	noteLen    = noteFields + macLen
+)
+
+type note struct {
+	flags byte
+
+	// from the client: the two paths to use, primary first. The epoch grows each
+	// time the choice changes.
+	primary, secondary byte
+	epoch              uint32
+
+	receipt
+}
+
+// probe reports whether the note asks for an answer; n may be nil.
+func (n *note) probe() bool { return n != nil && n.flags&flagProbe != 0 }
+
+// receipt tells the sender what has arrived on this path.
+type receipt struct {
+	ack   uint16 // number of the newest packet
+	count uint16 // packets received so far, wrapping
+	hold  uint16 // ms the newest one waited before this receipt left
+	at    uint32 // receiver's clock when it arrived, in ms, wrapping
 }
 
 type codec struct{ key []byte }
 
-func (c codec) mac(fields, body []byte) []byte {
+func (c codec) mac(head, fields []byte) []byte {
 	h := hmac.New(sha256.New, c.key)
+	h.Write(head)
 	h.Write(fields)
-	h.Write(body[:min(len(body), 32)]) // WireGuard authenticates its own payload
 	return h.Sum(nil)[:macLen]
 }
 
-func (c codec) pack(h header, body []byte) []byte {
-	out := make([]byte, headerLen+len(body))
-	copy(out, magic)
-	f := out[len(magic) : len(magic)+fieldsLen]
-	f[0], f[1], f[2], f[3] = h.kind, h.path, h.primary, h.secondary
-	binary.BigEndian.PutUint32(f[4:], h.epoch)
-	binary.BigEndian.PutUint32(f[8:], h.seq)
-	copy(out[len(magic)+fieldsLen:], c.mac(f, body))
-	copy(out[headerLen:], body)
+// pack builds a packet; n and data may each be nil.
+func (c codec) pack(path byte, seq uint16, n *note, data []byte) []byte {
+	typ, size := byte(typeData), headerLen+len(data)
+	if n != nil {
+		typ, size = typeDataNote, size+noteLen
+		if data == nil {
+			typ = typeNote
+		}
+	}
+	out := make([]byte, size)
+	out[0], out[1] = typ, path
+	binary.BigEndian.PutUint16(out[2:], seq)
+	rest := out[headerLen:]
+	if n != nil {
+		f := rest[:noteFields]
+		f[0], f[1], f[2] = n.flags, n.primary, n.secondary
+		binary.BigEndian.PutUint32(f[3:], n.epoch)
+		binary.BigEndian.PutUint16(f[7:], n.ack)
+		binary.BigEndian.PutUint16(f[9:], n.count)
+		binary.BigEndian.PutUint16(f[11:], n.hold)
+		binary.BigEndian.PutUint32(f[13:], n.at)
+		copy(rest[noteFields:], c.mac(out[:headerLen], f))
+		rest = rest[noteLen:]
+	}
+	copy(rest, data)
 	return out
 }
 
-func (c codec) unpack(d []byte) (header, []byte, bool) {
-	if len(d) < headerLen || string(d[:len(magic)]) != magic {
-		return header{}, nil, false
+// unpack splits a packet. A note with a bad signature spoils the whole packet.
+func (c codec) unpack(d []byte) (h header, n *note, data []byte, ok bool) {
+	if len(d) < headerLen || d[0] > typeNote || d[1] >= maxPaths {
+		return h, nil, nil, false
 	}
-	f, body := d[len(magic):len(magic)+fieldsLen], d[headerLen:]
-	if !hmac.Equal(d[len(magic)+fieldsLen:headerLen], c.mac(f, body)) {
-		return header{}, nil, false
+	h = header{d[0], d[1], binary.BigEndian.Uint16(d[2:])}
+	rest := d[headerLen:]
+	if h.typ == typeData {
+		return h, nil, rest, true
 	}
-	return header{f[0], f[1], f[2], f[3], binary.BigEndian.Uint32(f[4:]), binary.BigEndian.Uint32(f[8:])}, body, true
+	if len(rest) < noteLen {
+		return h, nil, nil, false
+	}
+	f := rest[:noteFields]
+	if !hmac.Equal(rest[noteFields:noteLen], c.mac(d[:headerLen], f)) {
+		return h, nil, nil, false
+	}
+	n = &note{
+		flags: f[0], primary: f[1], secondary: f[2], epoch: binary.BigEndian.Uint32(f[3:]),
+		receipt: receipt{
+			ack: binary.BigEndian.Uint16(f[7:]), count: binary.BigEndian.Uint16(f[9:]),
+			hold: binary.BigEndian.Uint16(f[11:]), at: binary.BigEndian.Uint32(f[13:]),
+		},
+	}
+	return h, n, rest[noteLen:], true
 }
 
-// A probe carries the queueing delay the client sees on the way down, so the
-// server can pace itself.
-const unknownQueue = 0xffff
-
-func probeBody(queue time.Duration, known bool) []byte {
-	ms := uint16(unknownQueue)
-	if known {
-		ms = uint16(max(0, min(queue.Milliseconds(), unknownQueue-1)))
+// fanout picks which of the two chosen paths (primary first) get a datagram:
+// both if it is small, else the first that is not stuck.
+func fanout[T comparable](pair [2]T, stuck func(T) bool, size int) []T {
+	switch {
+	case pair[0] == pair[1]:
+		return pair[:1]
+	case size <= smallMax:
+		return pair[:]
+	case stuck(pair[0]) && !stuck(pair[1]):
+		return pair[1:]
 	}
-	return binary.BigEndian.AppendUint16(nil, ms)
+	return pair[:1]
 }
 
-func parseProbe(body []byte) (queue time.Duration, known bool) {
-	if len(body) < 2 || binary.BigEndian.Uint16(body) == unknownQueue {
-		return 0, false
-	}
-	return time.Duration(binary.BigEndian.Uint16(body)) * time.Millisecond, true
-}
-
-// An echo carries the server's clock, so the client can tell the two directions
-// of a round trip apart.
-func echoBody(now time.Time) []byte {
-	return binary.BigEndian.AppendUint64(nil, uint64(now.UnixNano()))
-}
-
-func parseEcho(body []byte) (server time.Time) {
-	if len(body) >= 8 {
-		server = time.Unix(0, int64(binary.BigEndian.Uint64(body)))
-	}
-	return server
-}
-
-// fanout picks which of the two chosen paths (primary first) get a packet.
-func fanout[T comparable](pair [2]T, usable func(T) bool, mirror bool, size int) []T {
-	both := pair[:]
-	if pair[0] == pair[1] {
-		both = pair[:1]
-	}
-	var to []T
-	for _, p := range both {
-		if usable(p) {
-			to = append(to, p)
-		}
-	}
-	if len(to) == 0 {
-		to = both
-	}
-	if !mirror && size > smallMax {
-		to = to[:1]
-	}
-	return to
-}
-
-// wireSize is roughly what a tunnel packet of n bytes costs on the network.
+// wireSize is roughly what a datagram of n bytes costs on the network.
 func wireSize(n int) int { return n + headerLen + 28 }

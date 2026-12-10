@@ -11,21 +11,21 @@ type Client struct {
 	OnLimit func(float64) // new send limit for the tunnel interface, in bits/s
 	Logf    func(string, ...any)
 
-	codec  codec
-	paths  []*Path
-	active [2]*Path // primary and secondary; the same twice if there is only one path
-	mirror bool     // send large packets over both
-	epoch  uint32
-	seq    uint32
-	rate   autoRate
+	codec    codec
+	paths    []*Path
+	active   [2]*Path // primary and secondary; the same twice if there is only one path
+	epoch    uint32
+	announce bool // the choice changed and the server has not been told
+	rate     autoRate
 
-	start, nextMode, nextRebalance time.Time
-	lastSwap, lastTrouble          time.Time
-	streak                         int // rebalance rounds in a row that found something better
-	swaps                          []string
+	start, nextRound, nextSearch, nextRebalance time.Time
+	lastSwap                                    time.Time
+	turn                                        int // which of the other paths is probed next
+	streak                                      int // rebalance rounds in a row that found something better
+	swaps                                       []string
 }
 
-// NewClient needs at least one path and keeps at most 127.
+// NewClient needs at least one path and keeps at most 128.
 func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("no paths")
@@ -36,90 +36,100 @@ func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 	}
 	return &Client{
 		Deliver: func([]byte) {}, OnLimit: func(float64) {}, Logf: func(string, ...any) {},
-		codec: codec{key}, paths: paths, mirror: true,
+		codec: codec{key}, paths: paths,
 		active: [2]*Path{paths[0], paths[min(1, len(paths)-1)]},
-		epoch:  uint32(now.Unix()),
-		start:  now, lastTrouble: now, nextRebalance: now.Add(12 * time.Second),
+		epoch:  uint32(now.Unix()), announce: true,
+		start: now, nextRebalance: now.Add(startup + 2*time.Second),
 	}, nil
 }
 
-func (c *Client) header(kind byte, via *Path, seq uint32) header {
-	primary := c.active[0].id
-	if c.mirror {
-		primary |= mirrorFlag
-	}
-	return header{kind, via.id, primary, c.active[1].id, c.epoch, seq}
+func (c *Client) newNote() *note {
+	return &note{primary: c.active[0].id, secondary: c.active[1].id, epoch: c.epoch}
 }
+
+// repeatNote is how often data carries a note even with no receipt due: it
+// repeats the choice and keeps the server's idea of our address current.
+const repeatNote = 5 * time.Second
 
 // FromLocal sends one datagram from the local WireGuard to the server.
 func (c *Client) FromLocal(d []byte, now time.Time) {
-	flowing := func(p *Path) bool { return !p.stalled(now) }
-	for _, p := range fanout(c.active, flowing, c.mirror, len(d)) {
-		p.Send(c.codec.pack(c.header(kindData, p, 0), d))
+	stuck := func(p *Path) bool { return p.meter.stalled(now) }
+	for _, p := range fanout(c.active, stuck, len(d)) {
+		var n *note
+		if p.meter.due(now) || now.Sub(p.noted) >= repeatNote {
+			n = c.newNote()
+			p.meter.report(n, now)
+			p.noted = now
+		}
+		p.Send(c.codec.pack(p.id, p.meter.send(now), n, d))
 		c.rate.sent(wireSize(len(d)))
 	}
 }
 
+// sendNote sends a note by itself; a probe asks for an answer.
+func (c *Client) sendNote(p *Path, probe bool, now time.Time) {
+	n := c.newNote()
+	p.meter.report(n, now)
+	p.noted = now
+	var seq uint16
+	if probe {
+		n.flags |= flagProbe
+		seq = p.meter.send(now)
+	}
+	p.Send(c.codec.pack(p.id, seq, n, nil))
+}
+
 // FromPath handles one datagram received on path p.
 func (c *Client) FromPath(p *Path, d []byte, now time.Time) {
-	h, body, ok := c.codec.unpack(d)
+	h, n, data, ok := c.codec.unpack(d)
 	if !ok {
 		return
 	}
-	switch h.kind {
-	case kindEcho:
-		p.echo(h.seq, parseEcho(body), now)
-	case kindData:
-		c.Deliver(body)
+	p.meter.take(h, n, now)
+	if h.typ != typeNote {
+		c.Deliver(data)
 	}
 }
 
-// Tick drives probing, path choice and pacing; call it every 20 ms or so.
+// Tick drives receipts, probing, path choice and pacing; call it every 20 ms or so.
 func (c *Client) Tick(now time.Time) {
 	for _, p := range c.paths {
-		p.expire(now)
+		if !c.isActive(p) {
+			p.meter.giveUp(now)
+		}
 	}
-	if !now.Before(c.nextMode) {
-		c.nextMode = now.Add(100 * time.Millisecond)
-		c.chooseMode(now)
-	}
-	if q, ok := c.queue(upward, now); c.rate.step(now, q, ok) {
-		c.rate.apply(c.mirror, c.OnLimit)
-	}
-	c.probe(now)
+	c.order(now)
 	c.replaceDead(now)
 	if !now.Before(c.nextRebalance) {
 		c.nextRebalance = now.Add(5 * time.Second)
 		c.rebalance(now)
 	}
+	c.probe(now)
+	if c.announce {
+		c.announce = false
+		c.sendNote(c.active[0], false, now)
+		if c.active[1] != c.active[0] {
+			c.sendNote(c.active[1], false, now)
+		}
+	}
+	// receipts that found no data to ride on
+	for _, p := range c.paths {
+		if p.meter.due(now.Add(-rideWait)) {
+			c.sendNote(p, false, now)
+		}
+	}
+	if q, ok := c.queue(now); c.rate.step(now, q, ok) {
+		c.rate.apply(c.OnLimit)
+	}
 }
 
-// queue is the queueing delay in one direction. A full link delays every path
-// alike, so taking the smaller of the two filters out a single bad path.
-func (c *Client) queue(direction int, now time.Time) (best time.Duration, found bool) {
+// queue is the queueing delay on the way to the server. A full link delays every
+// path alike, so taking the smaller of the two filters out a single bad path.
+func (c *Client) queue(now time.Time) (best time.Duration, found bool) {
 	for _, p := range c.active {
-		if q, ok := p.delay[direction].queue(now); ok && (!found || q < best) {
+		if q, ok := p.meter.delay.queue(now); ok && (!found || q < best) {
 			best, found = q, true
 		}
 	}
 	return best, found
-}
-
-// probe sends a probe on every path that is due: often on the two in use (and on
-// all of them at the start), now and then on the rest.
-func (c *Client) probe(now time.Time) {
-	body := probeBody(c.queue(downward, now))
-	for _, p := range c.paths {
-		if now.Before(p.nextProbe) || (p.Ready != nil && !p.Ready()) {
-			continue
-		}
-		every := 2 * time.Second
-		if c.isActive(p) || now.Sub(c.start) < 10*time.Second {
-			every = 200 * time.Millisecond
-		}
-		p.nextProbe = now.Add(every)
-		c.seq++
-		p.pending = append(p.pending, probe{c.seq, now})
-		p.Send(c.codec.pack(c.header(kindProbe, p, c.seq), body))
-	}
 }

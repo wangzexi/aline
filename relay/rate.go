@@ -8,6 +8,7 @@ import "time"
 
 const (
 	rateStep       = 500 * time.Millisecond
+	cutEvery       = 2 * time.Second // receipts take a second or so to report back
 	congestedQueue = 30 * time.Millisecond
 	calmQueue      = 15 * time.Millisecond
 	rateFloor      = 500e3 // bits/s
@@ -40,7 +41,7 @@ func (r *autoRate) step(now time.Time, queue time.Duration, known bool) bool {
 	switch {
 	case !known:
 	case queue > congestedQueue && load > busyLoad && load > r.limit/2:
-		if now.Sub(r.lastCut) >= time.Second { // give the last cut time to show
+		if now.Sub(r.lastCut) >= cutEvery { // give the last cut time to show
 			base := load
 			if r.limit > 0 {
 				base = min(base, r.limit)
@@ -53,13 +54,10 @@ func (r *autoRate) step(now time.Time, queue time.Duration, known bool) bool {
 	return true
 }
 
-// apply calls set when the limit for the tunnel interface has moved. Mirrored
-// traffic goes out twice, so the interface gets half.
-func (r *autoRate) apply(mirror bool, set func(float64)) {
+// apply calls set when the limit for the tunnel interface has moved. It is set a
+// little under the wire rate, which also carries our headers and second copies.
+func (r *autoRate) apply(set func(float64)) {
 	want := r.limit * 0.95
-	if mirror {
-		want = r.limit * 0.5
-	}
 	if want > r.applied*1.02 || want < r.applied*0.98 {
 		r.applied = want
 		set(want)
@@ -91,7 +89,7 @@ func (t *delayTrack) add(raw time.Duration, now time.Time) {
 
 // queue is the smallest of the last few samples, so one late packet means nothing.
 func (t *delayTrack) queue(now time.Time) (time.Duration, bool) {
-	if t.n < len(t.recent) || now.Sub(t.at) > time.Second {
+	if t.n < len(t.recent) || now.Sub(t.at) > 2*receiptEvery+500*time.Millisecond {
 		return 0, false
 	}
 	return min(t.recent[0], t.recent[1], t.recent[2]), true

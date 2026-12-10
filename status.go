@@ -56,11 +56,7 @@ func cmdStatus(args []string) error {
 }
 
 func printStatus(s relay.Status, all bool) {
-	mode := "large packets on one path"
-	if s.Mirroring {
-		mode = "everything on both paths"
-	}
-	fmt.Printf("using        %s + %s (%s)\n", s.Primary, s.Secondary, mode)
+	fmt.Printf("using        %s + %s\n", s.Primary, s.Secondary)
 	if s.SendLimit > 0 {
 		fmt.Printf("send limit   %.1f Mbit/s, found automatically\n\n", s.SendLimit/1e6)
 	} else {

@@ -12,68 +12,106 @@ type Server struct {
 	OnLimit  func(float64) // new send limit for the tunnel interface, in bits/s
 
 	codec codec
-	addrs map[byte]netip.AddrPort // where each of the client's paths comes from
+	paths [maxPaths]*serverPath // by the client's path number; nil until heard from
 	rate  autoRate
 
 	// the client's latest choice
 	heard  bool
 	epoch  uint32
 	active [2]byte
-	mirror bool
+}
 
-	queue   time.Duration // on the way to the client, as the client reports it
-	queueAt time.Time
+type serverPath struct {
+	addr  netip.AddrPort
+	meter meter
 }
 
 func NewServer(key []byte) *Server {
 	return &Server{
 		SendPeer: func([]byte, netip.AddrPort) {}, Deliver: func([]byte) {}, OnLimit: func(float64) {},
-		codec: codec{key}, addrs: map[byte]netip.AddrPort{}, mirror: true,
+		codec: codec{key},
 	}
 }
 
 // FromPeer handles one datagram from the network.
 func (s *Server) FromPeer(d []byte, from netip.AddrPort, now time.Time) {
-	h, body, ok := s.codec.unpack(d)
+	h, n, data, ok := s.codec.unpack(d)
 	if !ok {
 		return
 	}
-	s.addrs[h.path] = from
-	// a restarted client may count from lower than before: accept big jumps back
-	if !s.heard || h.epoch > s.epoch || s.epoch-h.epoch > 3600 {
-		s.heard, s.epoch = true, h.epoch
-		s.active = [2]byte{h.primary &^ mirrorFlag, h.secondary}
-		s.mirror = h.primary&mirrorFlag != 0
-	}
-	switch h.kind {
-	case kindProbe:
-		if q, ok := parseProbe(body); ok {
-			s.queue, s.queueAt = q, now
+	p := s.paths[h.path]
+	// only a signed note says where a path is
+	if n != nil {
+		if p == nil {
+			p = &serverPath{}
+			s.paths[h.path] = p
 		}
-		h.kind = kindEcho
-		s.SendPeer(s.codec.pack(h, echoBody(now)), from)
-	case kindData:
-		s.Deliver(body)
+		p.addr = from
+		// a restarted client may count from lower than before: accept big jumps back
+		if !s.heard || n.epoch > s.epoch || s.epoch-n.epoch > 3600 {
+			s.heard, s.epoch = true, n.epoch
+			s.active = [2]byte{n.primary % maxPaths, n.secondary % maxPaths}
+		}
 	}
+	if p != nil {
+		p.meter.take(h, n, now)
+		if n.probe() {
+			s.sendNote(h.path, now)
+		}
+	}
+	if h.typ != typeNote {
+		s.Deliver(data)
+	}
+}
+
+// sendNote sends a receipt by itself.
+func (s *Server) sendNote(id byte, now time.Time) {
+	p := s.paths[id]
+	n := &note{}
+	p.meter.report(n, now)
+	s.SendPeer(s.codec.pack(id, 0, n, nil), p.addr)
 }
 
 // FromLocal sends one datagram from the local WireGuard back to the client.
-func (s *Server) FromLocal(d []byte) {
+func (s *Server) FromLocal(d []byte, now time.Time) {
 	if !s.heard {
 		return
 	}
-	known := func(id byte) bool { _, ok := s.addrs[id]; return ok }
-	for _, id := range fanout(s.active, known, s.mirror, len(d)) {
-		if known(id) {
-			s.SendPeer(s.codec.pack(header{kind: kindData, path: id, epoch: s.epoch}, d), s.addrs[id])
-			s.rate.sent(wireSize(len(d)))
+	stuck := func(id byte) bool { return s.paths[id] == nil || s.paths[id].meter.stalled(now) }
+	for _, id := range fanout(s.active, stuck, len(d)) {
+		p := s.paths[id]
+		if p == nil {
+			continue
 		}
+		var n *note
+		if p.meter.due(now) {
+			n = &note{}
+			p.meter.report(n, now)
+		}
+		s.SendPeer(s.codec.pack(id, p.meter.send(now), n, d), p.addr)
+		s.rate.sent(wireSize(len(d)))
 	}
 }
 
-// Tick adjusts the send limit; call it every 100 ms or so.
+// Tick sends receipts and adjusts the send limit; call it every 100 ms or so.
 func (s *Server) Tick(now time.Time) {
-	if s.rate.step(now, s.queue, now.Sub(s.queueAt) < time.Second) {
-		s.rate.apply(s.mirror, s.OnLimit)
+	for id, p := range s.paths {
+		if p != nil && p.meter.due(now.Add(-rideWait)) {
+			s.sendNote(byte(id), now)
+		}
+	}
+	var queue time.Duration
+	known := false
+	if s.heard {
+		for _, id := range s.active {
+			if p := s.paths[id]; p != nil {
+				if q, ok := p.meter.delay.queue(now); ok && (!known || q < queue) {
+					queue, known = q, true
+				}
+			}
+		}
+	}
+	if s.rate.step(now, queue, known) {
+		s.rate.apply(s.OnLimit)
 	}
 }

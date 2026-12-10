@@ -45,7 +45,7 @@ func (l *link) run(ctx context.Context, receive func([]byte)) {
 	}
 }
 
-// pump moves packets over conn until it breaks or goes silent.
+// pump moves packets over conn until it breaks, or stops answering.
 func (l *link) pump(ctx context.Context, conn net.Conn, receive func([]byte)) {
 	defer conn.Close()
 	for len(l.out) > 0 { // anything queued while dialing is stale
@@ -69,23 +69,27 @@ func (l *link) pump(ctx context.Context, conn net.Conn, receive func([]byte)) {
 		}
 	}()
 	l.connected.Store(true)
-	const patience = 20 * time.Second // probes are answered every few seconds
-	silence := time.NewTimer(patience)
-	defer silence.Stop()
+	// an unused connection may be quiet for minutes; one that was sent something
+	// and says nothing back for this long is broken
+	const patience = 20 * time.Second
+	var silence <-chan time.Time // runs while an answer is owed
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-broken:
 			return
-		case <-silence.C:
+		case <-silence:
 			return
 		case <-heard:
-			silence.Reset(patience)
+			silence = nil
 		case d := <-l.out:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
 			if _, err := conn.Write(d); err != nil {
 				return
+			}
+			if silence == nil {
+				silence = time.After(patience)
 			}
 		}
 	}
