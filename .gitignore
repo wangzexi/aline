@@ -1,0 +1,7 @@
+config.env
+*.key
+nodes.json
+nodes.names
+*.log
+__pycache__/
+.DS_Store
