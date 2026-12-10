@@ -12,7 +12,7 @@ A line：两台 Linux 之间的一根虚拟网线，线路差的时候也稳。
 sudo ./aline server
 ```
 
-它会打印一条带加入码的命令。记得在防火墙放行 UDP 47975（可用 `--port` 改）。在国内那台机器上运行它：
+它会自动查出本机的公网地址（向 checkip.amazonaws.com 等网站查询），打印一条带加入码的命令。记得在防火墙放行 UDP 47975（可用 `--port` 改）。在国内那台机器上运行它：
 
 ```
 sudo ./aline join <加入码> --nodes nodes.json
@@ -47,13 +47,6 @@ sudo aline remove
 改完文件几秒后自动生效，写错了就继续用原来的。服务直接读这个文件，所以放在固定位置（比如 `/etc/aline/nodes.json`）。不给 `--nodes` 就只走公网直连。
 
 aline 不解析订阅和分享链接。想跟着订阅更新，写个定时脚本生成这个文件即可。
-
-### 常用选项
-
-| 选项 | 用在 | 作用 |
-|---|---|---|
-| `--public ip` | server | 手动指定公网地址（默认向 api.ipify.org 查询） |
-| `--nodes 文件` | join | 节点列表 |
 
 ## 原理
 

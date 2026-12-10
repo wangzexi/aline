@@ -24,7 +24,6 @@ import (
 
 func cmdServer(args []string) error {
 	f, path := flags("server")
-	public := f.String("public", "", "public ip[:port] of this machine (detected if empty)")
 	port := f.Int("port", 47975, "UDP port to listen on; open it in the firewall")
 	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
@@ -36,7 +35,7 @@ func cmdServer(args []string) error {
 	c, err := loadConfig(*path)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		if c, err = newServer(*public, *port, *iface); err != nil {
+		if c, err = newServer(*port, *iface); err != nil {
 			return err
 		}
 		if err := c.save(*path); err != nil {
@@ -64,16 +63,12 @@ func cmdServer(args []string) error {
 }
 
 // newServer makes the keys for both ends and the code that carries the client's.
-func newServer(public string, port int, iface string) (Config, error) {
-	if public == "" {
-		var err error
-		if public, err = publicIP(); err != nil {
-			return Config{}, fmt.Errorf("could not detect the public address, pass --public: %w", err)
-		}
+func newServer(port int, iface string) (Config, error) {
+	ip, err := publicIP()
+	if err != nil {
+		return Config{}, fmt.Errorf("could not detect this machine's public address: %w", err)
 	}
-	if _, _, err := net.SplitHostPort(public); err != nil {
-		public = net.JoinHostPort(public, strconv.Itoa(port))
-	}
+	address := net.JoinHostPort(ip, strconv.Itoa(port))
 	serverKey, err := wgtypes.GeneratePrivateKey()
 	if err != nil {
 		return Config{}, err
@@ -90,12 +85,27 @@ func newServer(public string, port int, iface string) (Config, error) {
 	return Config{
 		Role: "server", Interface: iface, Listen: port,
 		Key: serverKey.String(), PeerKey: clientKey.PublicKey().String(), RelayKey: relayKey,
-		Code: joinCode{public, clientKey.String(), serverKey.PublicKey().String(), relayKey}.String(),
+		Code: joinCode{address, clientKey.String(), serverKey.PublicKey().String(), relayKey}.String(),
 	}, nil
 }
 
-func publicIP() (string, error) {
-	res, err := (&http.Client{Timeout: 10 * time.Second}).Get("https://api.ipify.org")
+// publicIP asks the outside world what our address is. Several sites, because
+// not all of them can be reached from everywhere.
+func publicIP() (ip string, err error) {
+	for _, site := range []string{"https://checkip.amazonaws.com", "https://icanhazip.com", "https://api.ipify.org"} {
+		if ip, err = askIP(site); err == nil {
+			return ip, nil
+		}
+	}
+	return "", err
+}
+
+func askIP(site string) (string, error) {
+	// the join code needs an IPv4 address
+	dial := func(ctx context.Context, _, address string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
+	}
+	res, err := (&http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{DialContext: dial}}).Get(site)
 	if err != nil {
 		return "", err
 	}
@@ -105,7 +115,10 @@ func publicIP() (string, error) {
 		return "", err
 	}
 	ip, err := netip.ParseAddr(strings.TrimSpace(string(b)))
-	return ip.String(), err
+	if err != nil {
+		return "", fmt.Errorf("%s did not answer with an address", site)
+	}
+	return ip.String(), nil
 }
 
 func cmdJoin(args []string) error {

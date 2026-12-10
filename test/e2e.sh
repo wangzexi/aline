@@ -51,8 +51,17 @@ EOF
 }
 nodes both >"$D/nodes-client.json"
 
-s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface alts0 --no-service >"$D/server.out"
+# set up outside the namespaces, where the public address can be looked up, then
+# point the join code at the test network instead
+"$BIN" server --config "$D/s/config.json" --interface alts0 --no-service >"$D/server.out"
 CODE=$(grep -o 'aline1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
+CODE=$(python3 - "$CODE" <<'EOF'
+import base64, json, sys
+j = json.loads(base64.urlsafe_b64decode(sys.argv[1][7:] + "==="))
+j["s"] = "10.201.0.1:47975"
+print("aline1." + base64.urlsafe_b64encode(json.dumps(j).encode()).decode().rstrip("="))
+EOF
+)
 c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes-client.json" --interface altc0 --no-service
 # `exec` so that $! is aline itself
 ip netns exec alt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
