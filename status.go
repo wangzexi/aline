@@ -63,29 +63,42 @@ func printStatus(s relay.Status, all bool) {
 		fmt.Print("send limit   none yet; it appears once the link has been full\n\n")
 	}
 
-	// paths in use first, then the most reliable, then the fastest
+	// paths in use first, then the other connected ones, the most reliable first
 	rank := func(p relay.PathStatus) int {
-		if p.Active {
+		switch {
+		case p.Active:
 			return 0
+		case p.Open:
+			return 1
 		}
-		return 1
+		return 2
 	}
 	slices.SortStableFunc(s.Paths, func(a, b relay.PathStatus) int {
 		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a.Bad, b.Bad), cmp.Compare(a.RTT, b.RTT))
 	})
+	open := 0
+	for _, p := range s.Paths {
+		if p.Open {
+			open++
+		}
+	}
+	total := len(s.Paths)
 	if !all {
-		s.Paths = s.Paths[:min(len(s.Paths), 8)]
+		s.Paths = s.Paths[:open]
 	}
 	fmt.Println("   delay  lost/late  path")
 	for _, p := range s.Paths {
-		mark, delay := " ", "     -"
+		mark, delay, bad := " ", "     -", "     -"
 		if p.Active {
 			mark = "*"
 		}
-		if p.Bad < 100 || p.RTT > 0 {
-			delay = fmt.Sprintf("%4dms", p.RTT)
+		if p.Open && p.RTT > 0 || p.Open && p.Bad < 100 {
+			delay, bad = fmt.Sprintf("%4dms", p.RTT), fmt.Sprintf("%5.1f%%", p.Bad)
 		}
-		fmt.Printf(" %s %s    %5.1f%%  %s\n", mark, delay, p.Bad, p.Name)
+		fmt.Printf(" %s %s    %s  %s\n", mark, delay, bad, p.Name)
+	}
+	if !all && total > open {
+		fmt.Printf("   and %d more, tried one a minute (--all lists them)\n", total-open)
 	}
 	if n := len(s.Swaps); n > 0 {
 		fmt.Println("\nrecent changes")

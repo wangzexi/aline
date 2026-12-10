@@ -32,15 +32,28 @@ func newPathSet(ctx context.Context, server string, receive func(*relay.Path, []
 	return s
 }
 
-// start opens a path and keeps it open until its Close is called.
-func (s *pathSet) start(name, entry string, dial dialFunc, closed func()) *relay.Path {
-	ctx, cancel := context.WithCancel(s.ctx)
-	l := newLink(dial)
-	p := &relay.Path{Name: name, Entry: entry, Send: l.send, Ready: l.connected.Load, Close: func() {
+// start makes a path. It is connected only between Open and Close, which the relay
+// calls, with Send and Ready, under its lock.
+func (s *pathSet) start(name, entry string, dial dialFunc, drop func()) *relay.Path {
+	var l *link // nil while not connected
+	var cancel context.CancelFunc
+	p := &relay.Path{Name: name, Entry: entry, Drop: drop}
+	p.Open = func() {
+		var ctx context.Context
+		ctx, cancel = context.WithCancel(s.ctx)
+		l = newLink(dial)
+		go l.run(ctx, func(d []byte) { s.receive(p, d) })
+	}
+	p.Close = func() {
 		cancel()
-		closed()
-	}}
-	go l.run(ctx, func(d []byte) { s.receive(p, d) })
+		l = nil
+	}
+	p.Send = func(d []byte) {
+		if l != nil {
+			l.send(d)
+		}
+	}
+	p.Ready = func() bool { return l != nil && l.connected.Load() }
 	return p
 }
 

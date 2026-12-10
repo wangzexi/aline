@@ -36,6 +36,7 @@ func (c *Client) order(now time.Time) {
 func (c *Client) swap(i int, with *Path, why string, now time.Time) {
 	old := c.active[i]
 	c.active[i] = with
+	with.trial = false
 	c.changed(now)
 	c.lastSwap, c.streak = now, 0
 	c.swaps = append(c.swaps, fmt.Sprintf("%s swap %s -> %s (%s)", now.Format("01-02 15:04:05"), old.Name, with.Name, why))
@@ -48,7 +49,7 @@ func (c *Client) swap(i int, with *Path, why string, now time.Time) {
 func (c *Client) bestSpare(keep *Path, qualifies func(*Path) bool) (best *Path) {
 	used := map[string]bool{keep.Entry: true}
 	for _, p := range c.paths {
-		if !c.isActive(p) && !p.retired && qualifies(p) && (best == nil || better(p, p.score(), best, best.score(), used)) {
+		if p.connected && !c.isActive(p) && !p.retired && qualifies(p) && (best == nil || better(p, best, used)) {
 			best = p
 		}
 	}

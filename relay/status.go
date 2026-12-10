@@ -15,6 +15,7 @@ type Status struct {
 type PathStatus struct {
 	Name   string  `json:"name"`
 	Active bool    `json:"active"`
+	Open   bool    `json:"open"`        // connected; the rest are not measured
 	RTT    int     `json:"rtt_ms"`      // median
 	Bad    float64 `json:"bad_percent"` // lost or late; 100 before any measurement
 }
@@ -26,7 +27,7 @@ func (c *Client) Status() Status {
 	}
 	for _, p := range c.paths {
 		rtts, bad := p.quality()
-		row := PathStatus{Name: p.Name, Active: c.isActive(p), Bad: 100 * bad}
+		row := PathStatus{Name: p.Name, Active: c.isActive(p), Open: p.connected, Bad: 100 * bad}
 		if len(rtts) > 0 {
 			row.RTT = int(rtts[len(rtts)/2].Milliseconds())
 		}

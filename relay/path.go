@@ -8,23 +8,21 @@ import (
 // Path is one way to reach the server: through a proxy node, or directly.
 type Path struct {
 	Name  string
-	Entry string // paths sharing an entry address tend to fail together
-	Send  func([]byte)
-	Ready func() bool // nil = always; nothing is probed until a path has connected
-	Close func()      // nil = nothing to do; called when the path is dropped
+	Entry string       // paths sharing an entry address tend to fail together
+	Send  func([]byte) // only called while the path is open
+	Open  func()       // nil = nothing to do; connect
+	Close func()       // nil = nothing to do; disconnect
+	Ready func() bool  // nil = always; nothing is probed until it has connected
+	Drop  func()       // nil = nothing to do; the path is gone for good
 
 	id        byte
-	born      time.Time
-	retired   bool // taken away; goes as soon as it is not needed
+	connected bool
+	trial     bool      // connected to see whether it deserves a place
+	since     time.Time // when it was connected, or disconnected
+	retired   bool      // taken away; goes as soon as it is not needed
 	meter     meter
 	noted     time.Time // when we last sent it a note
 	nextProbe time.Time
-}
-
-func (p *Path) close() {
-	if p.Close != nil {
-		p.Close()
-	}
 }
 
 const (

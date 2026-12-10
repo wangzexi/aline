@@ -11,7 +11,9 @@ import (
 // sim is a virtual network on a virtual clock: n paths with their own delay and loss.
 type sim struct {
 	now     time.Time
-	closed  []string // paths the client has let go of
+	dropped []string // paths the client has let go of for good
+	open    map[string]bool
+	stray   int // datagrams sent on a path that was not connected
 	c       *Client
 	s       *Server
 	paths   []*Path
@@ -31,7 +33,7 @@ type event struct {
 }
 
 func newSim(t *testing.T, delays ...time.Duration) *sim {
-	m := &sim{now: time.Unix(1_800_000_000, 0), rng: rand.New(rand.NewSource(1))}
+	m := &sim{now: time.Unix(1_800_000_000, 0), rng: rand.New(rand.NewSource(1)), open: map[string]bool{}}
 	key := []byte("test key")
 	m.s = NewServer(key)
 	m.delay, m.loss = nil, nil
@@ -58,8 +60,15 @@ func (m *sim) newPath(delay time.Duration) *Path {
 	m.delay, m.loss = append(m.delay, delay), append(m.loss, 0)
 	name := string(rune('A' + i))
 	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}), 1000)
-	p := &Path{Name: name, Entry: name, Close: func() { m.closed = append(m.closed, name) }}
+	p := &Path{Name: name, Entry: name,
+		Open:  func() { m.open[name] = true },
+		Close: func() { delete(m.open, name) },
+		Drop:  func() { m.dropped = append(m.dropped, name) },
+	}
 	p.Send = func(d []byte) {
+		if !m.open[name] {
+			m.stray++
+		}
 		if d[0] != typeNote {
 			m.copies++
 		}
@@ -155,8 +164,8 @@ func TestIdleLinkIsNearlySilent(t *testing.T) {
 	m.run(time.Minute)
 	before := m.packets
 	m.run(5 * time.Minute)
-	// 4 probes and their answers every 30 s
-	if n := m.packets - before; n > 100 {
+	// the 3 spares every 30 s, and one other tried every minute
+	if n := m.packets - before; n > 150 {
 		t.Fatalf("%d packets in 5 idle minutes with 20 paths", n)
 	}
 }
@@ -268,11 +277,12 @@ func TestSinglePathWorks(t *testing.T) {
 func TestRestartedClientIsFollowed(t *testing.T) {
 	m := newSim(t, 60*msec, 70*msec)
 	m.traffic(30 * time.Second)
-	c, _ := NewClient([]byte("test key"), m.paths, m.now)
-	c.Deliver = func([]byte) { m.atCli++ }
 	for _, p := range m.paths {
+		p.connected, p.trial, p.since = false, false, time.Time{}
 		p.meter, p.noted, p.nextProbe = meter{}, time.Time{}, time.Time{}
 	}
+	c, _ := NewClient([]byte("test key"), m.paths, m.now)
+	c.Deliver = func([]byte) { m.atCli++ }
 	m.c = c
 	m.traffic(10 * time.Second)
 	if _, up, down := m.send(20, 100); up < 20 || down < 20 {
@@ -314,8 +324,8 @@ func TestRemovingAPathInUseLosesNothing(t *testing.T) {
 		}
 	}
 	m.changePaths(t, next)
-	if m.c.isActive(gone) || !slices.Equal(m.closed, []string{gone.Name}) {
-		t.Fatalf("removed path %s: still active=%v, closed=%v", gone.Name, m.c.isActive(gone), m.closed)
+	if m.c.isActive(gone) || !slices.Equal(m.dropped, []string{gone.Name}) {
+		t.Fatalf("removed path %s: still active=%v, dropped=%v", gone.Name, m.c.isActive(gone), m.dropped)
 	}
 }
 
@@ -328,9 +338,9 @@ func TestReplacingEveryPathLosesNothing(t *testing.T) {
 	if got := m.using(); slices.Contains(got, "A") || slices.Contains(got, "B") {
 		t.Fatalf("still on old paths: %v", got)
 	}
-	slices.Sort(m.closed)
-	if !slices.Equal(m.closed, []string{"A", "B"}) {
-		t.Fatalf("closed = %v", m.closed)
+	slices.Sort(m.dropped)
+	if !slices.Equal(m.dropped, []string{"A", "B"}) {
+		t.Fatalf("dropped = %v", m.dropped)
 	}
 }
 
@@ -355,6 +365,59 @@ func TestOnePathGainsASecond(t *testing.T) {
 	m.run(5 * time.Second)
 	if got := m.using(); !slices.Equal(got, []string{"A", "B"}) {
 		t.Fatalf("using %v", got)
+	}
+}
+
+// however long the list, only a few paths are connected
+func TestOnlyAFewAreConnected(t *testing.T) {
+	var delays []time.Duration
+	for range 50 {
+		delays = append(delays, 60*msec)
+	}
+	m := newSim(t, delays...)
+	for range 600 {
+		m.run(time.Second)
+		if len(m.open) > poolSize+1 {
+			t.Fatalf("%d paths connected at %s", len(m.open), m.now.Sub(m.c.start))
+		}
+	}
+	if len(m.open) < poolSize {
+		t.Fatalf("only %d paths connected", len(m.open))
+	}
+	if m.stray != 0 {
+		t.Fatalf("%d datagrams sent on paths that were not connected", m.stray)
+	}
+}
+
+// a much better node far down the list gets its turn and is taken up
+func TestGoodPathIsFoundByTakingTurns(t *testing.T) {
+	var delays []time.Duration
+	for range 20 {
+		delays = append(delays, 150*msec)
+	}
+	delays[15] = 40 * msec
+	m := newSim(t, delays...)
+	m.run(20 * time.Minute)
+	if !m.c.isActive(m.paths[15]) {
+		t.Fatalf("not using the fast path: %v", m.using())
+	}
+}
+
+// nodes that do not answer are passed over at once, not one a minute
+func TestDeadNodesArePassedOver(t *testing.T) {
+	var delays []time.Duration
+	for range 30 {
+		delays = append(delays, 60*msec)
+	}
+	m := newSim(t, delays...)
+	for i := range 25 {
+		m.loss[i] = 1
+	}
+	m.run(time.Minute)
+	for _, p := range m.c.active {
+		if m.loss[p.id] == 1 {
+			t.Fatalf("still on a dead path after a minute: %v", m.using())
+		}
 	}
 }
 

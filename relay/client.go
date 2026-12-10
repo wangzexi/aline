@@ -20,8 +20,8 @@ type Client struct {
 	rate     autoRate
 
 	start, nextRound, nextSearch, nextRebalance time.Time
-	lastSwap                                    time.Time
-	turn                                        int // which of the other paths is probed next
+	nextTrial, lastSwap                         time.Time
+	turn                                        int // which path was last tried
 	streak                                      int // rebalance rounds in a row that found something better
 	swaps                                       []string
 }
@@ -38,9 +38,14 @@ func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 		start: now, nextRebalance: now.Add(startup + 2*time.Second),
 	}
 	for _, p := range paths {
-		c.add(p, now)
+		c.add(p)
 	}
 	c.active = [2]*Path{c.paths[0], c.paths[min(1, len(c.paths)-1)]}
+	for _, p := range c.active {
+		if !p.connected {
+			c.open(p, now)
+		}
+	}
 	return c, nil
 }
 
@@ -86,7 +91,9 @@ func (c *Client) FromPath(p *Path, d []byte, now time.Time) {
 	if !ok {
 		return
 	}
-	p.meter.take(h, n, now)
+	if p.connected {
+		p.meter.take(h, n, now)
+	}
 	if h.typ != typeNote {
 		c.Deliver(data)
 	}
@@ -102,6 +109,7 @@ func (c *Client) Tick(now time.Time) {
 	c.order(now)
 	c.replaceDead(now)
 	c.retire(now)
+	c.manage(now)
 	if !now.Before(c.nextRebalance) {
 		c.nextRebalance = now.Add(5 * time.Second)
 		c.rebalance(now)
