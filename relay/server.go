@@ -1,28 +1,37 @@
 package relay
 
-import "net/netip"
+import (
+	"encoding/binary"
+	"net/netip"
+	"time"
+)
 
 // Server follows the client's choice of paths. It is not safe for concurrent use.
 type Server struct {
 	SendPeer func([]byte, netip.AddrPort)
-	Deliver  func([]byte) // data from the client, to the local WireGuard
+	Deliver  func([]byte)  // data from the client, to the local WireGuard
+	OnLimit  func(float64) // new send limit for the tunnel interface, in bits/s
 
 	codec  codec
 	addrs  map[byte]netip.AddrPort // where each of the client's paths comes from
 	active []byte                  // primary, secondary
 	epoch  uint32
 	mirror bool
+	limit  limiter
+
+	queue   time.Duration // on the way to the client, as the client reports it
+	queueAt time.Time
 }
 
 func NewServer(key []byte) *Server {
 	return &Server{
-		SendPeer: func([]byte, netip.AddrPort) {}, Deliver: func([]byte) {},
+		SendPeer: func([]byte, netip.AddrPort) {}, Deliver: func([]byte) {}, OnLimit: func(float64) {},
 		codec: codec{key}, addrs: map[byte]netip.AddrPort{}, mirror: true,
 	}
 }
 
 // FromPeer handles one datagram from the network.
-func (s *Server) FromPeer(d []byte, from netip.AddrPort) {
+func (s *Server) FromPeer(d []byte, from netip.AddrPort, now time.Time) {
 	h, body, ok := s.codec.unpack(d)
 	if !ok {
 		return
@@ -35,7 +44,12 @@ func (s *Server) FromPeer(d []byte, from netip.AddrPort) {
 	}
 	switch h.kind {
 	case kindProbe:
-		s.SendPeer(s.codec.pack(header{kindEcho, h.path, h.a, h.b, h.epoch, h.seq}, nil), from)
+		if len(body) >= 2 {
+			if ms := binary.BigEndian.Uint16(body); ms != unknownQueue {
+				s.queue, s.queueAt = time.Duration(ms)*time.Millisecond, now
+			}
+		}
+		s.SendPeer(s.codec.pack(header{kindEcho, h.path, h.a, h.b, h.epoch, h.seq}, echoBody(now)), from)
 	case kindData:
 		s.Deliver(body)
 	}
@@ -54,5 +68,13 @@ func (s *Server) FromLocal(d []byte) {
 	}
 	for _, id := range targets {
 		s.SendPeer(s.codec.pack(header{kindData, id, 0, 0, s.epoch, 0}, d), s.addrs[id])
+		s.limit.sent(wireSize(len(d)))
+	}
+}
+
+// Tick adjusts the send limit; call it every 100 ms or so.
+func (s *Server) Tick(now time.Time) {
+	if s.limit.step(now, s.queue, now.Sub(s.queueAt) < time.Second) {
+		s.limit.apply(s.mirror, s.OnLimit)
 	}
 }

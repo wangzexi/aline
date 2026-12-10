@@ -66,7 +66,7 @@ func runServer(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
-	shape(c.Interface, c.Rate)
+	shape(c.Interface, 0)
 	pub, err := net.ListenUDP("udp4", &net.UDPAddr{Port: c.Listen})
 	if err != nil {
 		return err
@@ -82,6 +82,7 @@ func runServer(ctx context.Context, c Config) error {
 	s := relay.NewServer([]byte(c.RelayKey))
 	s.SendPeer = func(d []byte, to netip.AddrPort) { _, _ = pub.WriteToUDPAddrPort(d, to) }
 	s.Deliver = func(d []byte) { _, _ = wg.Write(d) }
+	s.OnLimit = func(bits float64) { shape(c.Interface, bits) }
 
 	type in struct {
 		data  []byte
@@ -92,15 +93,19 @@ func runServer(ctx context.Context, c Config) error {
 	go read(pub, func(d []byte, from netip.AddrPort) { events <- in{data: d, from: from} })
 	go read(wg, func(d []byte, _ netip.AddrPort) { events <- in{data: d, local: true} })
 	log.Printf("server ready on udp port %d, tunnel address %s", c.Listen, c.Address)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
 	for {
 		select {
+		case now := <-tick.C:
+			s.Tick(now)
 		case <-ctx.Done():
 			return nil
 		case e := <-events:
 			if e.local {
 				s.FromLocal(e.data)
 			} else {
-				s.FromPeer(e.data, e.from)
+				s.FromPeer(e.data, e.from, time.Now())
 			}
 		}
 	}
@@ -296,10 +301,8 @@ func runClient(ctx context.Context, c Config) error {
 		}
 	}
 	client.Logf = log.Printf
-	// two copies share the uplink, so mirroring leaves room for a third of it
-	rate := map[bool]float64{true: c.Rate * 0.33, false: c.Rate * 0.58}
-	client.OnMirror = func(on bool) { shape(c.Interface, rate[on]) }
-	shape(c.Interface, rate[client.Mirroring()])
+	shape(c.Interface, 0)
+	client.OnLimit = func(bits float64) { shape(c.Interface, bits) }
 
 	type localPacket struct {
 		data []byte

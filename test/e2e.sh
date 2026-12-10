@@ -39,7 +39,7 @@ printf 'vless://%s@10.201.0.11:1001?security=none#HK%%201\nvless://%s@10.201.0.1
 
 s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface alts0 --no-service >"$D/server.out"
 CODE=$(grep -o 'aline1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
-c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes.txt" --interface altc0 --rate 20 --no-service
+c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes.txt" --interface altc0 --no-service
 # `exec` so that $! is aline itself
 ip netns exec alt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
 SERVER=$!
@@ -95,13 +95,22 @@ sleep 20
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after reload"
 echo "ok"
 
-if command -v iperf3 >/dev/null; then
-	echo "== 8. throughput (shaped: 20 Mbit uplink)"
+echo "== 8. finds the bandwidth by itself (10 Mbit bottleneck each way)"
+for n in c s; do ip netns exec alt-$n tc qdisc add dev nic0 root tbf rate 10mbit burst 32kb latency 500ms; done
+for dir in "" -R; do
 	ip netns exec alt-s iperf3 -s -1 -B 10.99.97.1 >/dev/null 2>&1 &
 	PIDS="$PIDS $!"
 	sleep 1
-	c iperf3 -c 10.99.97.1 -t 5 | grep -E 'sender|receiver'
-fi
+	c iperf3 -c 10.99.97.1 -t 45 $dir >"$D/iperf.txt" &
+	IPERF=$!
+	sleep 20
+	RTT=$(c ping -q -c 100 -i 0.2 10.99.97.1 | awk -F/ '/^rtt/ {printf "%d", $5}')
+	wait $IPERF
+	echo "${dir:-upload}: $(grep receiver "$D/iperf.txt" | awk '{print $7, $8}'), ping while full ${RTT} ms"
+	[ "$RTT" -lt 150 ] || fail "latency under load is ${RTT} ms"
+	status | grep 'send limit' || true
+	sleep 5
+done
 
 echo "== 9. stopping cleans up"
 kill -TERM $CLIENT $SERVER

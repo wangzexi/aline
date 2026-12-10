@@ -2,6 +2,7 @@ package relay
 
 import (
 	"cmp"
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"time"
@@ -11,9 +12,9 @@ const mirrorHold = 60 * time.Second // primary must stay clean this long before 
 
 // Client chooses the paths. It is not safe for concurrent use.
 type Client struct {
-	Deliver  func([]byte) // data from the server, to the local WireGuard
-	OnMirror func(bool)   // mirroring turned on or off
-	Logf     func(string, ...any)
+	Deliver func([]byte)  // data from the server, to the local WireGuard
+	OnLimit func(float64) // new send limit for the tunnel interface, in bits/s
+	Logf    func(string, ...any)
 
 	codec   codec
 	paths   []*Path
@@ -22,6 +23,7 @@ type Client struct {
 	mirror  bool
 	epoch   uint32
 	seq     uint32
+	limit   limiter
 
 	start, nextMode, nextEval, lastSwap, lastTrouble time.Time
 
@@ -42,7 +44,7 @@ func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 		p.id = byte(i)
 	}
 	c := &Client{
-		Deliver: func([]byte) {}, OnMirror: func(bool) {}, Logf: func(string, ...any) {},
+		Deliver: func([]byte) {}, OnLimit: func(float64) {}, Logf: func(string, ...any) {},
 		codec: codec{key}, paths: paths, mirror: true,
 		epoch: uint32(now.Unix()), start: now, nextEval: now.Add(12 * time.Second), lastTrouble: now,
 	}
@@ -94,6 +96,7 @@ func (c *Client) FromLocal(d []byte, now time.Time) {
 	a, b := c.ids()
 	for _, p := range targets {
 		p.Send(c.codec.pack(header{kindData, p.id, a, b, c.epoch, 0}, d))
+		c.limit.sent(wireSize(len(d)))
 	}
 	c.upPackets++
 	c.upCopies += uint64(len(targets))
@@ -107,7 +110,11 @@ func (c *Client) FromPath(p *Path, d []byte, now time.Time) {
 	}
 	switch h.kind {
 	case kindEcho:
-		p.echo(h.seq, now)
+		var server time.Time
+		if len(body) >= 8 {
+			server = time.Unix(0, int64(binary.BigEndian.Uint64(body)))
+		}
+		p.echo(h.seq, server, now)
 	case kindData:
 		c.downPackets++
 		c.Deliver(body)
@@ -123,6 +130,9 @@ func (c *Client) Tick(now time.Time) {
 		c.nextMode = now.Add(100 * time.Millisecond)
 		c.chooseMode(now)
 	}
+	if q, ok := c.queue(now, func(p *Path) *delayTrack { return &p.up }); c.limit.step(now, q, ok) {
+		c.limit.apply(c.mirror, c.OnLimit)
+	}
 	c.probe(now)
 	c.replaceDead(now)
 	if !now.Before(c.nextEval) {
@@ -131,8 +141,22 @@ func (c *Client) Tick(now time.Time) {
 	}
 }
 
+// queue is the queueing delay in one direction. Our own uplink delays every path
+// alike, so the smaller of the two active paths filters out a single bad path.
+func (c *Client) queue(now time.Time, dir func(*Path) *delayTrack) (time.Duration, bool) {
+	var best time.Duration
+	found := false
+	for _, p := range c.active {
+		if q, ok := dir(p).queue(now); ok && (!found || q < best) {
+			best, found = q, true
+		}
+	}
+	return best, found
+}
+
 func (c *Client) probe(now time.Time) {
 	a, b := c.ids()
+	down := probeBody(c.queue(now, func(p *Path) *delayTrack { return &p.down }))
 	for _, p := range c.paths {
 		if now.Before(p.nextProbe) || (p.Ready != nil && !p.Ready()) {
 			continue
@@ -144,7 +168,7 @@ func (c *Client) probe(now time.Time) {
 		p.nextProbe = now.Add(every)
 		c.seq++
 		p.pending = append(p.pending, probe{c.seq, now})
-		p.Send(c.codec.pack(header{kindProbe, p.id, a, b, c.epoch, c.seq}, nil))
+		p.Send(c.codec.pack(header{kindProbe, p.id, a, b, c.epoch, c.seq}, down))
 	}
 }
 
@@ -194,7 +218,7 @@ func (c *Client) chooseMode(now time.Time) {
 	}
 	c.mirror = want
 	c.bump(now)
-	c.OnMirror(want)
+	c.limit.apply(want, c.OnLimit)
 	if want {
 		c.Logf("mirror on (%s: %s)", carrier.Name, why)
 	} else {
@@ -359,6 +383,7 @@ type Status struct {
 	UpPackets   uint64       `json:"up_packets"`
 	UpCopies    uint64       `json:"up_copies"`
 	DownPackets uint64       `json:"down_packets"`
+	SendLimit   float64      `json:"send_limit_bits"` // 0: none found yet
 	Paths       []PathStatus `json:"paths"`
 	Swaps       []string     `json:"swaps"`
 }
@@ -367,7 +392,8 @@ func (c *Client) Status() Status {
 	s := Status{
 		Primary: c.primary.Name, Secondary: c.secondary().Name, Mirroring: c.mirror,
 		UpPackets: c.upPackets, UpCopies: c.upCopies, DownPackets: c.downPackets,
-		Swaps: slices.Clone(c.swaps),
+		SendLimit: c.limit.limit,
+		Swaps:     slices.Clone(c.swaps),
 	}
 	for _, p := range c.paths {
 		row := PathStatus{Name: p.Name, Active: c.isActive(p)}

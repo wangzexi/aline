@@ -12,6 +12,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
+	"time"
 )
 
 // Magic starts every relay packet.
@@ -30,6 +31,26 @@ const (
 	macLen    = 8
 	headerLen = len(Magic) + fieldsLen + macLen
 )
+
+// A probe carries the queueing delay the client sees on the way down, so the server
+// can pace itself; an echo carries the server's clock, so the client can tell the
+// two directions apart.
+const unknownQueue = 0xffff
+
+func probeBody(queue time.Duration, known bool) []byte {
+	ms := uint16(unknownQueue)
+	if known {
+		ms = uint16(max(0, min(queue.Milliseconds(), unknownQueue-1)))
+	}
+	return binary.BigEndian.AppendUint16(nil, ms)
+}
+
+func echoBody(now time.Time) []byte {
+	return binary.BigEndian.AppendUint64(nil, uint64(now.UnixNano()))
+}
+
+// wireSize is roughly what a tunnel packet of n bytes costs on the network.
+func wireSize(n int) int { return n + headerLen + 28 }
 
 type header struct {
 	kind, path, a, b byte

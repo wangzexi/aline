@@ -38,6 +38,7 @@ type Path struct {
 	samples   []sample
 	lastEcho  time.Time
 	nextProbe time.Time
+	up, down  delayTrack // queueing delay towards the server and back
 }
 
 func (p *Path) expire(now time.Time) {
@@ -50,12 +51,17 @@ func (p *Path) expire(now time.Time) {
 	}
 }
 
-func (p *Path) echo(seq uint32, now time.Time) {
+// echo records the reply to a probe; serverTime is zero if the reply carried none.
+func (p *Path) echo(seq uint32, serverTime, now time.Time) {
 	for i, pr := range p.pending {
 		if pr.seq == seq {
 			p.samples = append(p.samples, sample{pr.sent, now.Sub(pr.sent)})
 			p.pending = slices.Delete(p.pending, i, i+1)
 			p.lastEcho = now
+			if !serverTime.IsZero() {
+				p.up.add(serverTime.Sub(pr.sent), now)
+				p.down.add(now.Sub(serverTime), now)
+			}
 			return
 		}
 	}

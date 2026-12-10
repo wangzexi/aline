@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.zx2c4.com/wireguard/wgctrl"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
@@ -71,16 +72,18 @@ func setupInterface(c Config, endpoint *net.UDPAddr) (int, error) {
 }
 
 // shape limits what we send so the queue builds here, where small flows can jump
-// it, and not at the provider's bandwidth cap.
-func shape(iface string, mbit float64) {
-	if mbit <= 0 {
-		return
+// it, and not at the provider's bandwidth cap. 0 means no limit.
+func shape(iface string, bits float64) {
+	args := []string{"qdisc", "replace", "dev", iface, "root", "cake", "unlimited"}
+	if bits > 0 {
+		args = append(args[:6], "bandwidth", strconv.Itoa(int(bits/1000))+"kbit")
 	}
-	rate := strconv.Itoa(int(mbit*1000)) + "kbit"
-	if err := command("tc", "qdisc", "replace", "dev", iface, "root", "cake", "bandwidth", rate); err != nil {
-		log.Printf("shaping unavailable: %v", err)
+	if err := command("tc", args...); err != nil {
+		shapeWarning.Do(func() { log.Printf("shaping unavailable, latency may rise under load: %v", err) })
 	}
 }
+
+var shapeWarning sync.Once
 
 func removeInterface(c Config) {
 	_ = exec.Command("ip", "link", "del", c.Interface).Run()

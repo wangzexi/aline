@@ -21,14 +21,13 @@ const (
 
 // Config is everything `aline run` needs. It holds private keys.
 type Config struct {
-	Role      string  `json:"role"` // "server" or "client"
-	Interface string  `json:"interface"`
-	Address   string  `json:"address"` // this end
-	Peer      string  `json:"peer"`    // the other end
-	Key       string  `json:"key"`     // WireGuard private key
-	PeerKey   string  `json:"peer_key"`
-	RelayKey  string  `json:"relay_key"`
-	Rate      float64 `json:"rate_mbit,omitempty"` // uplink of this machine, 0 = no shaping
+	Role      string `json:"role"` // "server" or "client"
+	Interface string `json:"interface"`
+	Address   string `json:"address"` // this end
+	Peer      string `json:"peer"`    // the other end
+	Key       string `json:"key"`     // WireGuard private key
+	PeerKey   string `json:"peer_key"`
+	RelayKey  string `json:"relay_key"`
 
 	// server
 	Listen int    `json:"listen,omitempty"`

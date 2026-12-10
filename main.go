@@ -98,7 +98,6 @@ func cmdServer(args []string) error {
 	f, path := flags("server")
 	public := f.String("public", "", "public ip[:port] of this machine (detected if empty)")
 	port := f.Int("port", 47975, "UDP port to listen on; open it in the firewall")
-	rate := f.Float64("rate", 0, "limit what this machine sends, in Mbit/s")
 	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
 	f.Parse(args)
@@ -136,7 +135,7 @@ func cmdServer(args []string) error {
 		code := joinCode{addr, clientKey.String(), serverKey.PublicKey().String(), relayKey}.String()
 		c = Config{Role: "server", Interface: *iface, Address: serverIP, Peer: clientIP,
 			Key: serverKey.String(), PeerKey: clientKey.PublicKey().String(), RelayKey: relayKey,
-			Rate: *rate, Listen: *port, Code: code}
+			Listen: *port, Code: code}
 		if err := c.save(*path); err != nil {
 			return err
 		}
@@ -162,7 +161,6 @@ func cmdJoin(args []string) error {
 	}
 	f, path := flags("join")
 	nodesFile := f.String("nodes", "", "file with one vless:// or anytls:// link per line, as extra paths; edits apply by themselves")
-	rate := f.Float64("rate", 0, "uplink of this machine in Mbit/s; keeps latency low under load")
 	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
 	f.Parse(args)
@@ -184,7 +182,7 @@ func cmdJoin(args []string) error {
 		return fmt.Errorf("join code: %w", err)
 	}
 	c := Config{Role: "client", Interface: *iface, Address: clientIP, Peer: serverIP,
-		Key: key.String(), PeerKey: j.ServerPub, RelayKey: j.RelayKey, Rate: *rate,
+		Key: key.String(), PeerKey: j.ServerPub, RelayKey: j.RelayKey,
 		Server: j.Server}
 	if *nodesFile != "" {
 		if c.Nodes, err = filepath.Abs(*nodesFile); err != nil {
@@ -270,7 +268,12 @@ func cmdStatus(args []string) error {
 	if s.Mirroring {
 		mode = "everything on both paths"
 	}
-	fmt.Printf("using        %s + %s (%s)\n\n", s.Primary, s.Secondary, mode)
+	fmt.Printf("using        %s + %s (%s)\n", s.Primary, s.Secondary, mode)
+	if s.SendLimit > 0 {
+		fmt.Printf("send limit   %.1f Mbit/s, found automatically\n\n", s.SendLimit/1e6)
+	} else {
+		fmt.Print("send limit   none yet; it appears once the link has been full\n\n")
+	}
 	slices.SortStableFunc(s.Paths, func(a, b relay.PathStatus) int {
 		switch {
 		case a.Active != b.Active && a.Active:

@@ -40,7 +40,7 @@ func newSim(t *testing.T, delays ...time.Duration) *sim {
 			if len(d) > headerLen {
 				m.copies[i]++
 			}
-			m.carry(i, func() { m.s.FromPeer(d, addr) })
+			m.carry(i, func() { m.s.FromPeer(d, addr, m.now) })
 		}
 		m.paths = append(m.paths, p)
 	}
@@ -80,6 +80,7 @@ func (m *sim) run(d time.Duration) {
 			e.do()
 		}
 		m.c.Tick(m.now)
+		m.s.Tick(m.now)
 	}
 }
 
