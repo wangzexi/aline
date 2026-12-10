@@ -1,42 +1,53 @@
 package main
 
 import (
+	"cmp"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
+
+	"github.com/sagernet/sing/common/json"
+	"github.com/wangzexi/aline/proxy"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const defaultConfig = "/etc/aline/config.json"
+// configPath is where an installed machine keeps its config. The environment
+// variable lets the tests run both ends on one machine.
+var configPath = cmp.Or(os.Getenv("ALINE_CONFIG"), "/etc/aline/config.json")
 
-// Config is everything `aline run` needs. It holds private keys.
+// Config is everything one end needs. A client's also lists its proxy nodes
+// under "outbounds", in sing-box's format.
 type Config struct {
-	Role      string `json:"role"` // "server" or "client"
-	Interface string `json:"interface"`
-	Key       string `json:"key"` // WireGuard private key
-	PeerKey   string `json:"peer_key"`
-	RelayKey  string `json:"relay_key"`
+	// client: where the server is, ip:port
+	Server string `json:"server,omitempty"`
 
-	// server
+	// server: the UDP port, and the address clients are told to use
 	Listen int    `json:"listen,omitempty"`
-	Code   string `json:"code,omitempty"` // for the client to join with
+	Public string `json:"public,omitempty"`
 
-	// client
-	Server string `json:"server,omitempty"` // public ip:port
-	Nodes  string `json:"nodes,omitempty"`  // sing-box config listing proxy nodes
+	Key       string `json:"key"`                 // the secret both ends share
+	Interface string `json:"interface,omitempty"` // default aline0
 }
+
+// clientFile is what the server writes for the other end.
+type clientFile struct {
+	Server    string `json:"server"`
+	Key       string `json:"key"`
+	Outbounds []any  `json:"outbounds"`
+}
+
+func (c Config) isServer() bool { return c.Server == "" }
 
 // The two ends of the cable.
 const (
 	serverIP = "10.99.97.1"
 	clientIP = "10.99.97.2"
 )
-
-func (c Config) isServer() bool { return c.Role == "server" }
 
 // address is this end of the cable, peer the other.
 func (c Config) address() string {
@@ -55,56 +66,66 @@ func (c Config) peer() string {
 
 func (c Config) statusPath() string { return "/run/" + c.Interface + ".json" }
 
-func loadConfig(path string) (Config, error) {
+// parseConfig reads a config and, for a client, its nodes. Its errors never
+// quote the file, which is full of secrets.
+func parseConfig(data []byte) (Config, []proxy.Node, error) {
 	var c Config
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return c, err
+	if json.Unmarshal(data, &c) != nil {
+		return c, nil, errors.New("not valid JSON")
 	}
-	return c, json.Unmarshal(b, &c)
+	c.Interface = cmp.Or(c.Interface, "aline0")
+	if secret, err := base64.StdEncoding.DecodeString(c.Key); err != nil || len(secret) != 32 {
+		return c, nil, errors.New(`"key" is missing or damaged`)
+	}
+	if c.isServer() {
+		if c.Listen == 0 {
+			return c, nil, errors.New(`needs "server" (on a client) or "listen" (on a server)`)
+		}
+		return c, nil, nil
+	}
+	if _, err := netip.ParseAddrPort(c.Server); err != nil {
+		return c, nil, errors.New(`"server" should be ip:port`)
+	}
+	nodes, err := proxy.ParseNodes(data)
+	return c, nodes, err
 }
 
-func (c Config) save(path string) error {
-	b, err := json.MarshalIndent(c, "", "  ")
+// loadConfig reads a config file, returning its content too.
+func loadConfig(path string) (Config, []proxy.Node, []byte, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
+		return Config{}, nil, nil, err
+	}
+	c, nodes, err := parseConfig(data)
+	return c, nodes, data, err
+}
+
+// saveConfig writes the installed config, readable by root only.
+func saveConfig(data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(configPath), 0o700); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), 0o600)
+	return os.WriteFile(configPath, data, 0o600)
 }
 
-// joinCode is what the server hands to the client.
-type joinCode struct {
-	Server    string `json:"s"`
-	ClientKey string `json:"c"`
-	ServerPub string `json:"p"`
-	RelayKey  string `json:"r"`
+func newKey() (string, error) {
+	secret := make([]byte, 32)
+	_, err := rand.Read(secret)
+	return base64.StdEncoding.EncodeToString(secret), err
 }
 
-const codePrefix = "aline1."
-
-func (j joinCode) String() string {
-	b, _ := json.Marshal(j)
-	return codePrefix + base64.RawURLEncoding.EncodeToString(b)
-}
-
-func parseCode(s string) (joinCode, error) {
-	var j joinCode
-	rest, ok := strings.CutPrefix(strings.TrimSpace(s), codePrefix)
-	if !ok {
-		return j, errors.New("not an aline join code")
+// keys derives everything from the shared secret: this end's WireGuard private
+// key, the other end's public key, and the key that signs relay packets.
+func (c Config) keys() (private, peerPublic wgtypes.Key, relayKey []byte) {
+	secret, _ := base64.StdEncoding.DecodeString(c.Key) // checked by parseConfig
+	derive := func(purpose string) []byte {
+		h := hmac.New(sha256.New, secret)
+		h.Write([]byte("aline " + purpose))
+		return h.Sum(nil)
 	}
-	b, err := base64.RawURLEncoding.DecodeString(rest)
-	if err == nil {
-		err = json.Unmarshal(b, &j)
+	server, client := wgtypes.Key(derive("server")), wgtypes.Key(derive("client"))
+	if c.isServer() {
+		return server, client.PublicKey(), derive("relay")
 	}
-	if err != nil {
-		return j, errors.New("join code is damaged; copy it again")
-	}
-	if _, err := netip.ParseAddrPort(j.Server); err != nil {
-		return j, fmt.Errorf("join code has a bad server address: %w", err)
-	}
-	return j, nil
+	return client, server.PublicKey(), derive("relay")
 }

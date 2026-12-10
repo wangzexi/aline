@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -22,17 +23,17 @@ func writeStatus(path string, s relay.Status) {
 }
 
 func cmdStatus(args []string) error {
-	f, path := flags("status")
+	f := flag.NewFlagSet("aline status", flag.ExitOnError)
 	all := f.Bool("all", false, "list every path")
 	f.Parse(args)
-	c, err := loadConfig(*path)
+	c, _, _, err := loadConfig(configPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return errors.New("not set up on this machine")
 	case errors.Is(err, fs.ErrPermission):
 		return errors.New("needs root; run it with sudo")
 	case err != nil:
-		return err
+		return fmt.Errorf("%s has a mistake: %w\nA tunnel that is already running carries on as before; fix the file", configPath, err)
 	}
 	if ago, ok := lastHandshake(c.Interface); ok && ago < 3*time.Minute {
 		fmt.Printf("connected    other end %s, last handshake %s ago\n", c.peer(), ago.Round(time.Second))

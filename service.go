@@ -17,7 +17,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-ExecStart=%s run --config %s
+ExecStart=%s run
 Restart=always
 RestartSec=3
 
@@ -26,7 +26,7 @@ WantedBy=multi-user.target
 `
 
 // install copies this binary into place and runs it as a service that survives reboots.
-func install(configPath string) error {
+func install() error {
 	self, err := os.Executable()
 	if err != nil {
 		return err
@@ -47,7 +47,7 @@ func install(configPath string) error {
 			return err
 		}
 	}
-	if err := os.WriteFile(unitPath, fmt.Appendf(nil, unit, binaryPath, configPath), 0o644); err != nil {
+	if err := os.WriteFile(unitPath, fmt.Appendf(nil, unit, binaryPath), 0o644); err != nil {
 		return err
 	}
 	for _, args := range [][]string{{"daemon-reload"}, {"enable", "-q", "aline"}, {"restart", "aline"}} {

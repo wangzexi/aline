@@ -1,31 +1,17 @@
 package main
 
-// The node file: reading it and noticing when it changes.
+// Noticing changes to the config, which is where the proxy nodes are listed.
 
 import (
 	"bytes"
 	"context"
 	"log"
-	"os"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/wangzexi/aline/proxy"
 )
-
-// loadNodes reads the node file, returning its content too. No file means no nodes.
-func loadNodes(file string) ([]proxy.Node, []byte, error) {
-	if file == "" {
-		return nil, nil, nil
-	}
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return nil, nil, err
-	}
-	nodes, err := proxy.ParseNodes(data)
-	return nodes, data, err
-}
 
 // checkNodes makes sure sing-box accepts the nodes.
 func checkNodes(ctx context.Context, nodes []proxy.Node) error {
@@ -52,17 +38,17 @@ func same(a, b []proxy.Node) bool {
 	return keys(a) == keys(b)
 }
 
-// watchNodes returns true once the file holds a different, usable list of nodes,
+// watchConfig returns true once the file says something different and usable,
 // or false when ctx ends. A file that is missing or has a mistake in it is left
-// alone: the old list stays.
-func watchNodes(ctx context.Context, file string, seen []byte, current []proxy.Node) bool {
+// alone: what is running keeps running.
+func watchConfig(ctx context.Context, seen []byte, current Config, currentNodes []proxy.Node) bool {
 	for {
 		select {
 		case <-ctx.Done():
 			return false
 		case <-time.After(5 * time.Second):
 		}
-		nodes, data, err := loadNodes(file)
+		c, nodes, data, err := loadConfig(configPath)
 		if data == nil || bytes.Equal(data, seen) {
 			continue
 		}
@@ -71,8 +57,8 @@ func watchNodes(ctx context.Context, file string, seen []byte, current []proxy.N
 			err = checkNodes(ctx, nodes)
 		}
 		if err != nil {
-			log.Printf("%s changed but has a problem, keeping the old nodes: %v", file, err)
-		} else if !same(nodes, current) {
+			log.Printf("%s changed but has a problem, carrying on as before: %v", configPath, err)
+		} else if c != current || !same(nodes, currentNodes) {
 			return true
 		}
 	}

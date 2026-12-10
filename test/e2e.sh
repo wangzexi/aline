@@ -39,37 +39,31 @@ cat >"$D/nodes.json" <<EOF
 EOF
 ip netns exec alt-n "$SINGBOX" run -c "$D/nodes.json" >"$D/nodes.log" 2>&1 &
 PIDS="$PIDS $!"
-# written like a sing-box config; the "direct" entry must be ignored
-nodes() { # the second node only if $1 is "both"
+# set up the server outside the namespaces, where its public address can be looked up
+(cd "$D" && env ALINE_CONFIG="$D/s.json" "$BIN" server --no-service >server.out)
+KEY=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["key"])' "$D/aline.json")
+# own interface name, so that nothing collides with an aline running on this machine
+sed -i 's/^{/{"interface": "alts0",/' "$D/s.json"
+# the client file as the server wrote it, pointed at the test network and with
+# nodes added; the "direct" entry must be ignored
+clientconfig() { # the second node only if $1 is "both"
 	cat <<EOF
-{"outbounds": [
+{"server": "10.201.0.1:47975", "key": "$KEY", "interface": "altc0", "outbounds": [
   {"type": "direct", "tag": "ignored"},
   {"type": "vless", "tag": "HK 1", "server": "10.201.0.11", "server_port": 1001, "uuid": "$UUID"}
 EOF
 	[ "$1" != both ] || echo '  ,{"type": "shadowsocks", "tag": "SG 2", "server": "10.201.0.12", "server_port": 1001, "method": "aes-128-gcm", "password": "test-password"}'
 	echo ']}'
 }
-nodes both >"$D/nodes-client.json"
-
-# set up outside the namespaces, where the public address can be looked up, then
-# point the join code at the test network instead
-"$BIN" server --config "$D/s/config.json" --interface alts0 --no-service >"$D/server.out"
-CODE=$(grep -o 'aline1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
-CODE=$(python3 - "$CODE" <<'EOF'
-import base64, json, sys
-j = json.loads(base64.urlsafe_b64decode(sys.argv[1][7:] + "==="))
-j["s"] = "10.201.0.1:47975"
-print("aline1." + base64.urlsafe_b64encode(json.dumps(j).encode()).decode().rstrip("="))
-EOF
-)
-c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes-client.json" --interface altc0 --no-service
-# `exec` so that $! is aline itself
-ip netns exec alt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
+clientconfig both >"$D/client.json"
+c env ALINE_CONFIG="$D/c.json" "$BIN" client "$D/client.json" --no-service
+# `ip netns exec` and `env` both exec, so $! is aline itself
+ip netns exec alt-s env ALINE_CONFIG="$D/s.json" "$BIN" run >"$D/server.log" 2>&1 &
 SERVER=$!
-ip netns exec alt-c "$BIN" run --config "$D/c/config.json" >"$D/client.log" 2>&1 &
+ip netns exec alt-c env ALINE_CONFIG="$D/c.json" "$BIN" run >"$D/client.log" 2>&1 &
 CLIENT=$!
 PIDS="$PIDS $SERVER $CLIENT"
-status() { c "$BIN" status --config "$D/c/config.json"; }
+status() { c env ALINE_CONFIG="$D/c.json" "$BIN" status "$@"; }
 loss() { c ping -q "$@" 10.99.97.1 | grep -o '[0-9.]*% packet loss' | cut -d% -f1; }
 
 sleep 15
@@ -105,14 +99,16 @@ sleep 75
 status | sed -n 2p
 status | grep -q 'one path' || fail "still mirroring on a clean link"
 
-echo "== 7. editing the node file takes effect by itself"
+echo "== 7. editing the config takes effect by itself"
 paths() { status_all | grep -cE '(direct|HK 1|SG 2)$'; }
-status_all() { c "$BIN" status --all --config "$D/c/config.json" | sed -n '/lost\/late/,/^$/p'; }
+status_all() { status --all | sed -n '/lost\/late/,/^$/p'; }
 [ "$(paths)" = 3 ] || fail "expected 3 paths before the edit"
-echo 'not json' >>"$D/nodes-client.json"
+echo 'not json' >>"$D/c.json"
 sleep 8
-[ "$(paths)" = 3 ] || fail "a broken file must be ignored"
-nodes one >"$D/nodes-client.json"
+[ "$(loss -c 40 -i 0.05)" = 0 ] || fail "a broken file must not stop the tunnel"
+grep -q 'carrying on as before' "$D/client.log" || fail "the mistake was not logged"
+status 2>&1 | grep -q 'has a mistake' || fail "status must point out the mistake"
+clientconfig one >"$D/c.json"
 sleep 20
 [ "$(paths)" = 2 ] || fail "removed node is still there"
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after reload"

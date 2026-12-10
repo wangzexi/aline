@@ -1,12 +1,12 @@
 package main
 
-// The commands that set a machine up: server, join and remove.
+// The commands that set a machine up: server, client and remove.
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/base64"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -18,75 +18,86 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
+const clientFileName = "aline.json"
+
 func cmdServer(args []string) error {
-	f, path := flags("server")
-	port := f.Int("port", 47975, "UDP port to listen on; open it in the firewall")
-	iface := f.String("interface", "aline0", "network interface name")
-	noService := f.Bool("no-service", false, "only write the config")
+	f := flag.NewFlagSet("aline server", flag.ExitOnError)
+	port := f.Int("port", 47975, "UDP port to listen on; open it in the firewall (first run only)")
+	noService := f.Bool("no-service", false, "only write the files")
 	f.Parse(args)
 	if err := needRoot(); err != nil {
 		return err
 	}
 
-	c, err := loadConfig(*path)
+	c, _, _, err := loadConfig(configPath)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
-		if c, err = newServer(*port, *iface); err != nil {
-			return err
-		}
-		if err := c.save(*path); err != nil {
+		if c, err = newServer(*port); err != nil {
 			return err
 		}
 	case err != nil:
-		return err
+		return fmt.Errorf("%s: %w", configPath, err)
 	case !c.isServer():
-		return fmt.Errorf("%s is already set up as a client; run `aline remove` first", *path)
+		return errors.New("this machine is already set up as a client; run `aline remove` first")
 	default:
-		fmt.Println("Already set up; this is the same join code as before.")
+		fmt.Println("Already set up; the key is the same as before.")
 	}
 	if !*noService {
-		if err := install(*path); err != nil {
+		if err := install(); err != nil {
 			return err
 		}
 	}
-	j, err := parseCode(c.Code)
-	if err != nil {
+	if err := writeClientFile(c); err != nil {
 		return err
 	}
-	fmt.Printf("\nOn the other machine, run (the code is a secret):\n\n  sudo aline join %s\n\n", c.Code)
-	fmt.Printf("It will reach this machine at %s. Allow UDP port %d in this machine's firewall.\n", j.Server, c.Listen)
+	fmt.Printf(`
+Wrote %[1]s. It holds the key, so treat it like a password.
+Copy it to the other machine and run:
+
+  sudo aline client %[1]s
+
+Allow UDP port %[2]d in this machine's firewall.
+`, clientFileName, c.Listen)
 	return nil
 }
 
-// newServer makes the keys for both ends and the code that carries the client's.
-func newServer(port int, iface string) (Config, error) {
+// newServer makes a key and saves the server's config.
+func newServer(port int) (Config, error) {
 	ip, err := publicIP()
 	if err != nil {
 		return Config{}, fmt.Errorf("could not detect this machine's public address: %w", err)
 	}
-	address := net.JoinHostPort(ip, strconv.Itoa(port))
-	serverKey, err := wgtypes.GeneratePrivateKey()
+	key, err := newKey()
 	if err != nil {
 		return Config{}, err
 	}
-	clientKey, err := wgtypes.GeneratePrivateKey()
+	c := Config{Listen: port, Public: net.JoinHostPort(ip, strconv.Itoa(port)), Key: key}
+	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
 		return Config{}, err
 	}
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		return Config{}, err
+	c.Interface = "aline0"
+	return c, saveConfig(append(data, '\n'))
+}
+
+// writeClientFile puts the other end's config in the current directory.
+func writeClientFile(c Config) error {
+	data, err := json.MarshalIndent(clientFile{c.Public, c.Key, []any{}}, "", "  ")
+	if err != nil {
+		return err
 	}
-	relayKey := base64.StdEncoding.EncodeToString(secret)
-	return Config{
-		Role: "server", Interface: iface, Listen: port,
-		Key: serverKey.String(), PeerKey: clientKey.PublicKey().String(), RelayKey: relayKey,
-		Code: joinCode{address, clientKey.String(), serverKey.PublicKey().String(), relayKey}.String(),
-	}, nil
+	if err := os.WriteFile(clientFileName, append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	// under sudo, give it to the person who has to copy it
+	uid, err1 := strconv.Atoi(os.Getenv("SUDO_UID"))
+	gid, err2 := strconv.Atoi(os.Getenv("SUDO_GID"))
+	if err1 == nil && err2 == nil {
+		return os.Chown(clientFileName, uid, gid)
+	}
+	return nil
 }
 
 // publicIP asks the outside world what our address is. Several sites, because
@@ -101,7 +112,7 @@ func publicIP() (ip string, err error) {
 }
 
 func askIP(site string) (string, error) {
-	// the join code needs an IPv4 address
+	// the tunnel needs an IPv4 address
 	dial := func(ctx context.Context, _, address string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "tcp4", address)
 	}
@@ -121,52 +132,45 @@ func askIP(site string) (string, error) {
 	return ip.String(), nil
 }
 
-func cmdJoin(args []string) error {
-	// the code may come before the flags, where the flag package would stop
-	var code string
+func cmdClient(args []string) error {
+	// the file may come before the flags, where the flag package would stop
+	var file string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		code, args = args[0], args[1:]
+		file, args = args[0], args[1:]
 	}
-	f, path := flags("join")
-	nodes := f.String("nodes", "", "sing-box config whose proxy outbounds are used as extra paths; edits apply by themselves")
-	iface := f.String("interface", "aline0", "network interface name")
-	noService := f.Bool("no-service", false, "only write the config")
+	f := flag.NewFlagSet("aline client", flag.ExitOnError)
+	noService := f.Bool("no-service", false, "only write the files")
 	f.Parse(args)
-	if code == "" {
-		code = f.Arg(0)
+	if file == "" {
+		file = f.Arg(0)
 	}
-	j, err := parseCode(code)
-	if err != nil {
-		return err
+	if file == "" {
+		return fmt.Errorf("which file? use: aline client %s (`aline server` writes it)", clientFileName)
 	}
 	if err := needRoot(); err != nil {
 		return err
 	}
-	if old, err := loadConfig(*path); err == nil && old.isServer() {
-		return fmt.Errorf("%s is already set up as a server; run `aline remove` first", *path)
+	c, nodes, data, err := loadConfig(file)
+	if err == nil && c.isServer() {
+		err = errors.New("this is a server's config, not the file for the client")
 	}
-	c := Config{Role: "client", Interface: *iface, Server: j.Server,
-		Key: j.ClientKey, PeerKey: j.ServerPub, RelayKey: j.RelayKey}
-	if *nodes != "" {
-		if c.Nodes, err = filepath.Abs(*nodes); err != nil {
-			return err
-		}
-		list, _, err := loadNodes(c.Nodes)
-		if err == nil {
-			err = checkNodes(context.Background(), list)
-		}
-		if err != nil {
-			return fmt.Errorf("%s: %w", c.Nodes, err)
-		}
-		fmt.Printf("Using %d nodes from %s.\n", len(list), c.Nodes)
+	if err == nil {
+		err = checkNodes(context.Background(), nodes)
 	}
-	if err := c.save(*path); err != nil {
+	if err != nil {
+		return fmt.Errorf("%s: %w", file, err)
+	}
+	if old, _, _, err := loadConfig(configPath); err == nil && old.isServer() {
+		return errors.New("this machine is already set up as a server; run `aline remove` first")
+	}
+	if err := saveConfig(data); err != nil {
 		return err
 	}
+	fmt.Printf("Saved to %s (%d proxy nodes). Edit that file to change them; it applies by itself.\n", configPath, len(nodes))
 	if *noService {
 		return nil
 	}
-	if err := install(*path); err != nil {
+	if err := install(); err != nil {
 		return err
 	}
 	return waitForPeer(c)
@@ -186,21 +190,19 @@ func waitForPeer(c Config) error {
 	return errors.New("installed, but no answer yet; check the server's firewall, then `aline status`")
 }
 
-func cmdRemove(args []string) error {
-	f, path := flags("remove")
-	f.Parse(args)
+func cmdRemove([]string) error {
 	if err := needRoot(); err != nil {
 		return err
 	}
-	c, loadErr := loadConfig(*path)
+	c, _, _, loadErr := loadConfig(configPath)
 	uninstall()
 	if loadErr == nil {
 		removeInterface(c)
 	}
-	if err := os.Remove(*path); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(configPath); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	_ = os.Remove(filepath.Dir(*path)) // only if empty
+	_ = os.Remove(filepath.Dir(configPath)) // only if empty
 	fmt.Println("Removed.")
 	return nil
 }

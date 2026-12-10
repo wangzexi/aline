@@ -6,16 +6,20 @@ A line：两台 Linux 之间的一根虚拟网线，线路差的时候也稳。
 
 ## 用法
 
+两台机器用同一个 `aline` 程序。
+
 在国外那台机器上：
 
 ```
 sudo ./aline server
 ```
 
-它会自动查出本机的公网地址（向 checkip.amazonaws.com 等网站查询），打印一条带加入码的命令。记得在防火墙放行 UDP 47975（可用 `--port` 改）。在国内那台机器上运行它：
+它会在当前目录生成 `aline.json`。记得在防火墙放行 UDP 47975（可用 `--port` 改）。
+
+把 `aline.json` 拷到国内那台机器上（里面有密钥，当密码对待），然后：
 
 ```
-sudo ./aline join <加入码> --nodes nodes.json
+sudo ./aline client aline.json
 ```
 
 看状态、卸载：
@@ -27,30 +31,42 @@ sudo aline remove
 
 装好后开机自启。
 
-### 节点
+## 配置文件
 
-节点用来当额外的路。节点文件就是 sing-box 的配置格式，aline 只读里面 `outbounds` 的代理节点，其他内容忽略，所以现成的 sing-box 配置可以直接用。`tag` 是显示的名字。
+客户端的配置文件就这些：
 
 ```json
 {
-  "outbounds": [
-    {"type": "anytls", "tag": "香港", "server": "hk.example.com", "server_port": 443,
-     "password": "...", "tls": {"enabled": true}},
-    {"type": "shadowsocks", "tag": "日本", "server": "jp.example.com", "server_port": 8388,
-     "method": "aes-128-gcm", "password": "..."}
-  ]
+  "server": "203.0.113.5:47975",
+  "key": "……",
+  "outbounds": []
 }
 ```
 
-各协议的写法见 [sing-box 文档](https://sing-box.sagernet.org/configuration/outbound/)。节点得支持转发 UDP，不支持 `detour`（链式代理）。
+- `server`：服务器的公网地址。生成时自动查出来的（向 checkip.amazonaws.com 等网站查询），不对就改这里。
+- `key`：两端共用的密钥。
+- `outbounds`：可选的代理节点，当额外的路用。空着就只走公网直连。
 
-改完文件几秒后自动生效，写错了就继续用原来的。服务直接读这个文件，所以放在固定位置（比如 `/etc/aline/nodes.json`）。不给 `--nodes` 就只走公网直连。
+安装后它在 `/etc/aline/config.json`，**改这个文件**几秒后自动生效，写错了就继续按原来的跑。
 
-aline 不解析订阅和分享链接。想跟着订阅更新，写个定时脚本生成这个文件即可。
+### 节点
+
+`outbounds` 就是 sing-box 的格式，各协议的写法见 [sing-box 文档](https://sing-box.sagernet.org/configuration/outbound/)，`tag` 是显示的名字。
+
+```json
+"outbounds": [
+  {"type": "anytls", "tag": "香港", "server": "hk.example.com", "server_port": 443,
+   "password": "...", "tls": {"enabled": true}},
+  {"type": "shadowsocks", "tag": "日本", "server": "jp.example.com", "server_port": 8388,
+   "method": "aes-128-gcm", "password": "..."}
+]
+```
+
+节点得支持转发 UDP，不支持 `detour`（链式代理）。aline 不解析订阅和分享链接，想跟着订阅更新，写个定时脚本改这一段即可。
 
 ## 原理
 
-- 国内端同时探测所有路（节点文件里的节点，最多 126 个，加公网直连），挑最好的两条。
+- 国内端同时探测所有路（配置里的节点，最多 126 个，加公网直连），挑最好的两条。
 - 300 字节以内的小包永远两条路各发一份，先到的算数（WireGuard 自带去重）。
 - 大包平时只走主路；主路一丢包就改成双发，连续 60 秒干净后恢复。
 - 某条路没回应就自动换掉。
@@ -68,7 +84,7 @@ make test
 sudo test/e2e.sh dist/aline-linux-amd64 /path/to/sing-box
 ```
 
-`e2e.sh` 在临时网络空间里模拟客户端、服务器和两个节点，验证断线切换、节点文件重载和清理。
+`e2e.sh` 在临时网络空间里模拟客户端、服务器和两个节点，验证断线切换、配置重载和清理。
 
 ## 实测（2026-12-10 深夜，国内云主机 ⇄ 新加坡，真实节点）
 

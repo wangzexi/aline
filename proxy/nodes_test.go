@@ -49,7 +49,6 @@ func TestMistakesAreReportedWithoutContent(t *testing.T) {
 		`anytls://hunter2@a.example.com:443`,
 		`{"outbounds": [{"type": "trojan", "password": "hunter2"}]}`,
 		`{"outbounds": [{"type": "trojan", "password": "hunter2",]`,
-		`{"outbounds": [{"type": "direct"}]}`,
 	} {
 		_, err := ParseNodes([]byte(bad))
 		if err == nil || strings.Contains(err.Error(), "hunter2") {

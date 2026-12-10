@@ -23,7 +23,8 @@ func (n Node) Key() string { return fmt.Sprint(n.Name, n.outbound) }
 var others = []string{"direct", "block", "dns", "selector", "urltest"}
 
 // ParseNodes reads the proxy servers among the "outbounds" of a sing-box config.
-// The rest of the config is ignored. Comments are allowed, as in sing-box.
+// The rest of the config is ignored, and there may be none. Comments are
+// allowed, as in sing-box.
 func ParseNodes(data []byte) ([]Node, error) {
 	var config struct {
 		Outbounds []map[string]any `json:"outbounds"`
@@ -51,9 +52,6 @@ func ParseNodes(data []byte) ([]Node, error) {
 		}
 		delete(o, "tag")
 		nodes = append(nodes, Node{Name: name, Host: server, outbound: o})
-	}
-	if len(nodes) == 0 {
-		return nil, errors.New(`no proxy servers in "outbounds"`)
 	}
 	return nodes, nil
 }

@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -20,28 +21,25 @@ import (
 	"github.com/wangzexi/aline/relay"
 )
 
-func cmdRun(args []string) error {
-	f, path := flags("run")
-	f.Parse(args)
+func cmdRun([]string) error {
 	if err := needRoot(); err != nil {
-		return err
-	}
-	c, err := loadConfig(*path)
-	if err != nil {
 		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	defer removeInterface(c)
-	if c.isServer() {
-		return serve(ctx, c)
-	}
 	for {
-		// connect returns without error when stopped, or when the nodes changed
-		if err := connect(ctx, c); err != nil || ctx.Err() != nil {
+		c, nodes, data, err := loadConfig(configPath)
+		if err != nil {
+			return fmt.Errorf("%s: %w", configPath, err)
+		}
+		if c.isServer() {
+			return serve(ctx, c)
+		}
+		// connect returns without error when stopped, or when the config changed
+		if err := connect(ctx, c, nodes, data); err != nil || ctx.Err() != nil {
 			return err
 		}
-		log.Printf("%s changed, reconnecting with the new nodes", c.Nodes)
+		log.Printf("%s changed, reconnecting", configPath)
 	}
 }
 
@@ -87,6 +85,7 @@ func serve(ctx context.Context, c Config) error {
 	if err != nil {
 		return err
 	}
+	defer removeInterface(c)
 	public, err := net.ListenUDP("udp4", &net.UDPAddr{Port: c.Listen})
 	if err != nil {
 		return err
@@ -100,7 +99,8 @@ func serve(ctx context.Context, c Config) error {
 	defer wg.Close()
 
 	var mu sync.Mutex
-	s := relay.NewServer([]byte(c.RelayKey))
+	_, _, relayKey := c.keys()
+	s := relay.NewServer(relayKey)
 	s.SendPeer = func(d []byte, to netip.AddrPort) { _, _ = public.WriteToUDPAddrPort(d, to) }
 	s.Deliver = func(d []byte) { _, _ = wg.Write(d) }
 	s.OnLimit = func(bits float64) { shape(c.Interface, bits) }
@@ -117,13 +117,9 @@ func serve(ctx context.Context, c Config) error {
 	return nil
 }
 
-func connect(ctx context.Context, c Config) error {
+func connect(ctx context.Context, c Config, nodes []proxy.Node, data []byte) error {
 	ctx, reconnect := context.WithCancel(ctx)
 	defer reconnect()
-	nodes, file, err := loadNodes(c.Nodes)
-	if err != nil {
-		log.Printf("node file: %v", err)
-	}
 	local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		return err
@@ -132,6 +128,7 @@ func connect(ctx context.Context, c Config) error {
 	if _, err := setupInterface(c, local.LocalAddr().(*net.UDPAddr)); err != nil {
 		return err
 	}
+	defer removeInterface(c)
 	var dialer *proxy.Dialer
 	if len(nodes) > 0 {
 		if dialer, err = proxy.NewDialer(ctx, nodes); err != nil {
@@ -157,7 +154,8 @@ func connect(ctx context.Context, c Config) error {
 		})
 	}
 
-	client, err := relay.NewClient([]byte(c.RelayKey), paths, time.Now())
+	_, _, relayKey := c.keys()
+	client, err := relay.NewClient(relayKey, paths, time.Now())
 	if err != nil {
 		return err
 	}
@@ -181,13 +179,11 @@ func connect(ctx context.Context, c Config) error {
 			client.FromLocal(d, time.Now())
 		})
 	})
-	if c.Nodes != "" {
-		go func() {
-			if watchNodes(ctx, c.Nodes, file, nodes) {
-				reconnect()
-			}
-		}()
-	}
+	go func() {
+		if watchConfig(ctx, data, c, nodes) {
+			reconnect()
+		}
+	}()
 
 	log.Printf("client ready, %d paths (%d nodes + direct), tunnel address %s", len(paths), len(nodes), c.address())
 	defer os.Remove(c.statusPath())

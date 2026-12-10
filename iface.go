@@ -31,14 +31,7 @@ func command(name string, args ...string) error {
 // On the client, endpoint is the local relay that WireGuard talks to.
 func setupInterface(c Config, endpoint *net.UDPAddr) (int, error) {
 	removeInterface(c) // left over from a crash
-	key, err := wgtypes.ParseKey(c.Key)
-	if err != nil {
-		return 0, fmt.Errorf("private key: %w", err)
-	}
-	peerKey, err := wgtypes.ParseKey(c.PeerKey)
-	if err != nil {
-		return 0, fmt.Errorf("peer key: %w", err)
-	}
+	key, peerKey, _ := c.keys()
 	peer := wgtypes.PeerConfig{
 		PublicKey:  peerKey,
 		AllowedIPs: []net.IPNet{{IP: net.ParseIP(c.peer()).To4(), Mask: net.CIDRMask(32, 32)}},
