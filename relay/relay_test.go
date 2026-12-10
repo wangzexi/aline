@@ -138,7 +138,7 @@ func (m *sim) using() []string {
 
 func TestPicksTwoFastestPaths(t *testing.T) {
 	m := newSim(t, 180*msec, 150*msec, 60*msec, 70*msec)
-	m.run(40 * time.Second)
+	m.run(5 * time.Minute) // it starts with any two and trades up one at a time
 	if got := m.using(); !slices.Equal(got, []string{"C", "D"}) {
 		t.Fatalf("active = %v, want C and D", got)
 	}
@@ -418,6 +418,36 @@ func TestDeadNodesArePassedOver(t *testing.T) {
 		if m.loss[p.id] == 1 {
 			t.Fatalf("still on a dead path after a minute: %v", m.using())
 		}
+	}
+}
+
+// it uses the first two straight away and adds the spares one by one
+func TestStartsSmallAndFillsUpSlowly(t *testing.T) {
+	var delays []time.Duration
+	for range 20 {
+		delays = append(delays, 60*msec)
+	}
+	m := newSim(t, delays...)
+	m.run(time.Second)
+	if _, up, down := m.send(10, 100); up < 10 || down < 10 {
+		t.Fatalf("not usable at once: up=%d down=%d", up, down)
+	}
+	if n := len(m.open); n != 3 {
+		t.Fatalf("%d connected after 2 s, want the two in use and one more", n)
+	}
+	m.run(30 * time.Second)
+	if n := len(m.open); n != poolSize {
+		t.Fatalf("%d connected after half a minute, want %d", n, poolSize)
+	}
+}
+
+// if the first two are dead there is no waiting around
+func TestDeadStartIsLeftQuickly(t *testing.T) {
+	m := newSim(t, 60*msec, 60*msec, 70*msec, 80*msec)
+	m.loss[0], m.loss[1] = 1, 1
+	m.traffic(8 * time.Second)
+	if _, up, down := m.send(20, 100); up < 20 || down < 20 {
+		t.Fatalf("up=%d down=%d, using %v", up, down, m.using())
 	}
 }
 

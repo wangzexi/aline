@@ -65,9 +65,6 @@ func (c *Client) usable(now time.Time) func(*Path) bool {
 
 // replaceDead swaps out an active path that stopped answering.
 func (c *Client) replaceDead(now time.Time) {
-	if now.Sub(c.start) < startup+2*time.Second {
-		return // still getting to know the paths
-	}
 	for i := range c.active {
 		dead := c.active[i]
 		if dead.meter.silent(now) <= deadAfter {
@@ -84,16 +81,11 @@ func (c *Client) replaceDead(now time.Time) {
 
 // rebalance replaces the weaker path only when another stays clearly better.
 func (c *Client) rebalance(now time.Time) {
-	usable := c.usable(now)
-	if c.lastSwap.IsZero() && now.Sub(c.start) < 2*startup {
-		c.pickInitial(usable, now)
-		return
-	}
 	worst := 0
 	if c.active[1].score() > c.active[0].score() {
 		worst = 1
 	}
-	spare := c.bestSpare(c.active[1-worst], usable)
+	spare := c.bestSpare(c.active[1-worst], c.usable(now))
 	if spare == nil {
 		c.streak = 0
 		return
@@ -107,37 +99,4 @@ func (c *Client) rebalance(now time.Time) {
 	if c.streak >= 3 && now.Sub(c.lastSwap) > time.Minute {
 		c.swap(worst, spare, fmt.Sprintf("score %.0f -> %.0f", have, want), now)
 	}
-}
-
-// pickInitial jumps straight to the best pair once the first probes are in.
-func (c *Client) pickInitial(usable func(*Path) bool, now time.Time) {
-	var best [2]*Path
-	var cost float64
-	apart := false
-	for i, x := range c.paths {
-		for _, y := range c.paths[i+1:] {
-			if !usable(x) || !usable(y) {
-				continue
-			}
-			a, pc := x.Entry != y.Entry, x.score()+y.score()
-			if best[0] == nil || (a && !apart) || (a == apart && pc < cost) {
-				best, cost, apart = [2]*Path{x, y}, pc, a
-			}
-		}
-	}
-	if best[0] == nil {
-		return
-	}
-	for _, p := range best {
-		if c.isActive(p) {
-			continue
-		}
-		for i, old := range c.active {
-			if old != best[0] && old != best[1] {
-				c.swap(i, p, "initial pick", now)
-				break
-			}
-		}
-	}
-	c.lastSwap = now
 }

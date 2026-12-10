@@ -35,7 +35,7 @@ func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 		Deliver: func([]byte) {}, OnLimit: func(float64) {}, Logf: func(string, ...any) {},
 		codec: codec{key},
 		epoch: uint32(now.Unix()), announce: true,
-		start: now, nextRebalance: now.Add(startup + 2*time.Second),
+		start: now, nextRebalance: now.Add(5 * time.Second),
 	}
 	for _, p := range paths {
 		c.add(p)

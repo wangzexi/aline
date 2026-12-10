@@ -3,12 +3,15 @@ package relay
 import "time"
 
 // Of all the paths only a few are connected: the two in use and three spares.
-// Every minute one of the others is connected on trial, and stays if it beats the
-// worst spare. Everything else costs nothing, however long the list is.
+// It starts with any two, adds the spares one by one, and from then on connects
+// one of the others every minute on trial, which stays if it beats the worst
+// spare. So the choice gets better over time, and everything else costs nothing,
+// however long the list is.
 
 const (
-	poolSize   = 5 // two in use and three spares
-	trialEvery = time.Minute
+	poolSize   = 5                // two in use and three spares
+	fillEvery  = 10 * time.Second // while there are empty places
+	trialEvery = time.Minute      // once they are all taken
 	trialTime  = 8 * time.Second  // to connect and answer
 	retryAfter = 30 * time.Second // before the same path is tried again
 	spareProbe = 30 * time.Second
@@ -63,11 +66,15 @@ func (c *Client) manage(now time.Time) {
 			}
 		}
 	}
-	// fill empty places right away; once full, try one more every so often
-	for ; members < poolSize && c.try(now); members++ {
+	// something in use is failing or going away: fill every place at once
+	if c.quiet(now) || c.active[0].retired || c.active[1].retired {
+		for ; members < poolSize && c.try(now); members++ {
+		}
+		return
 	}
-	if trials == 0 && !now.Before(c.nextTrial) {
-		c.try(now)
+	// otherwise there is no hurry: one at a time
+	if trials == 0 && !now.Before(c.nextTrial) && c.try(now) && members+1 < poolSize {
+		c.nextTrial = now.Add(fillEvery)
 	}
 }
 

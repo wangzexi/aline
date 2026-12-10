@@ -11,6 +11,7 @@ import (
 // SetPaths makes next the set of paths. Paths already known keep what has been
 // measured. Those left out are dropped once they are no longer used.
 func (c *Client) SetPaths(next []*Path, now time.Time) {
+	c.nextTrial = now // the new ones need not wait for their first turn
 	for _, p := range c.paths {
 		p.retired = !slices.Contains(next, p)
 	}

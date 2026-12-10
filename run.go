@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"net/netip"
 	"os"
@@ -137,6 +138,9 @@ func connect(ctx context.Context, c Config, nodes []proxy.Node, data []byte) err
 	})
 	paths, err := set.update(nodes)
 	if err == nil {
+		// start with the direct path and any node; later ones get their turn in
+		// this order too
+		rand.Shuffle(len(paths)-1, func(i, j int) { paths[i+1], paths[j+1] = paths[j+1], paths[i+1] })
 		_, _, relayKey := c.keys()
 		client, err = relay.NewClient(relayKey, paths, time.Now())
 	}
