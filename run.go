@@ -78,9 +78,6 @@ func runServer(ctx context.Context, c Config) error {
 		return err
 	}
 	defer wg.Close()
-	if err := sharePort(c, true); err != nil {
-		return err
-	}
 
 	s := relay.NewServer([]byte(c.RelayKey))
 	s.SendPeer = func(d []byte, to netip.AddrPort) { _, _ = pub.WriteToUDPAddrPort(d, to) }

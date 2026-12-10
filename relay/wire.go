@@ -14,7 +14,7 @@ import (
 	"encoding/binary"
 )
 
-// Magic starts every relay packet; a firewall rule may match it to share a port.
+// Magic starts every relay packet.
 const Magic = "ALINE\x01"
 
 const (

@@ -82,27 +82,6 @@ func shape(iface string, mbit float64) {
 	}
 }
 
-// sharePort redirects relay packets arriving on an already-open UDP port to ours.
-func sharePort(c Config, add bool) error {
-	if c.SharePort == 0 {
-		return nil
-	}
-	rule := []string{"PREROUTING", "-p", "udp", "--dport", strconv.Itoa(c.SharePort),
-		"-m", "string", "--algo", "bm", "--string", "ALINE",
-		"-m", "comment", "--comment", c.Interface,
-		"-j", "REDIRECT", "--to-ports", strconv.Itoa(c.Listen)}
-	run := func(op string) error {
-		return command("iptables", append([]string{"-t", "nat", op}, rule...)...)
-	}
-	for run("-D") == nil { // drop copies left over from a crash
-	}
-	if add {
-		return run("-I")
-	}
-	return nil
-}
-
 func removeInterface(c Config) {
-	_ = sharePort(c, false)
 	_ = exec.Command("ip", "link", "del", c.Interface).Run()
 }

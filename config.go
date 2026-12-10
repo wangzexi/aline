@@ -31,9 +31,8 @@ type Config struct {
 	Rate      float64 `json:"rate_mbit,omitempty"` // uplink of this machine, 0 = no shaping
 
 	// server
-	Listen    int    `json:"listen,omitempty"`
-	SharePort int    `json:"share_port,omitempty"` // also accept on a port the firewall already allows
-	Code      string `json:"code,omitempty"`
+	Listen int    `json:"listen,omitempty"`
+	Code   string `json:"code,omitempty"`
 
 	// client
 	Server string `json:"server,omitempty"` // public ip:port

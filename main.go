@@ -98,7 +98,6 @@ func cmdServer(args []string) error {
 	f, path := flags("server")
 	public := f.String("public", "", "public ip[:port] of this machine (detected if empty)")
 	port := f.Int("port", 47975, "UDP port to listen on; open it in the firewall")
-	share := f.Int("share-port", 0, "also accept on this already-open UDP port, e.g. 41641 used by Tailscale")
 	rate := f.Float64("rate", 0, "limit what this machine sends, in Mbit/s")
 	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
@@ -116,10 +115,6 @@ func cmdServer(args []string) error {
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	default:
-		reach := *port
-		if *share != 0 {
-			reach = *share
-		}
 		addr := *public
 		if addr == "" {
 			if addr, err = publicIP(); err != nil {
@@ -127,7 +122,7 @@ func cmdServer(args []string) error {
 			}
 		}
 		if _, _, err := net.SplitHostPort(addr); err != nil {
-			addr = net.JoinHostPort(addr, strconv.Itoa(reach))
+			addr = net.JoinHostPort(addr, strconv.Itoa(*port))
 		}
 		serverKey, err := wgtypes.GeneratePrivateKey()
 		if err != nil {
@@ -141,7 +136,7 @@ func cmdServer(args []string) error {
 		code := joinCode{addr, clientKey.String(), serverKey.PublicKey().String(), relayKey}.String()
 		c = Config{Role: "server", Interface: *iface, Address: serverIP, Peer: clientIP,
 			Key: serverKey.String(), PeerKey: clientKey.PublicKey().String(), RelayKey: relayKey,
-			Rate: *rate, Listen: *port, SharePort: *share, Code: code}
+			Rate: *rate, Listen: *port, Code: code}
 		if err := c.save(*path); err != nil {
 			return err
 		}
@@ -156,7 +151,7 @@ func cmdServer(args []string) error {
 		return err
 	}
 	fmt.Printf("\nOn the other machine, run (the code is a secret):\n\n  sudo aline join %s\n\n", c.Code)
-	fmt.Printf("It will reach this machine at %s over UDP; make sure the firewall allows it.\n", j.Server)
+	fmt.Printf("It will reach this machine at %s. Allow UDP port %d in this machine's firewall.\n", j.Server, c.Listen)
 	return nil
 }
 
