@@ -6,7 +6,12 @@ A line：两台 Linux 之间的一根虚拟网线，线路差的时候也稳。
 
 ## 用法
 
-两台机器用同一个 `aline` 程序。
+两台机器用同一个 `aline` 程序。从 [Releases](https://github.com/wangzexi/aline/releases) 下载（ARM 机器把 `amd64` 换成 `arm64`）：
+
+```
+curl -Lo aline https://github.com/wangzexi/aline/releases/latest/download/aline-linux-amd64
+chmod +x aline
+```
 
 在国外那台机器上：
 
@@ -91,10 +96,12 @@ sudo test/e2e.sh dist/aline-linux-amd64 /path/to/sing-box
 
 `e2e.sh` 在临时网络空间里模拟客户端、服务器和两个节点，验证断线切换、配置重载和清理。
 
-## 实测（2026-12-10 深夜，国内云主机 ⇄ 新加坡，真实节点）
+推送 `v*` 标签后 GitHub Actions 自动构建并发布，只保留最近三个版本。
 
-改名和换节点文件之前的版本：30 秒 300 个包零丢包，平均延迟 81 ms，进程占内存约 25 MB。还没做过晚高峰的长时间测试。
+## 实测
+
+2026-12-11，国内云主机 ⇄ 新加坡，135 个真实节点：内存约 30 MB，延迟 64 ms，ping 零丢包，下载约 10 Mbit/s。刚换上节点时先用到的比较一般（190 ms），十几分钟后自己换到了好的。还没做过晚高峰的长时间测试。
 
 ## 协议
 
-GPL-3.0-or-later（因为链接了 sing-box）。
+[GPL-3.0-or-later](LICENSE)（因为链接了 sing-box）。
