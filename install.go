@@ -8,12 +8,12 @@ import (
 )
 
 const (
-	binaryPath = "/usr/local/bin/aqiao"
-	unitPath   = "/etc/systemd/system/aqiao.service"
+	binaryPath = "/usr/local/bin/aline"
+	unitPath   = "/etc/systemd/system/aline.service"
 )
 
 const unit = `[Unit]
-Description=aqiao tunnel
+Description=aline tunnel
 After=network-online.target
 Wants=network-online.target
 
@@ -50,7 +50,7 @@ func install(configPath string) error {
 	if err := os.WriteFile(unitPath, fmt.Appendf(nil, unit, binaryPath, configPath), 0o644); err != nil {
 		return err
 	}
-	for _, args := range [][]string{{"daemon-reload"}, {"enable", "-q", "aqiao"}, {"restart", "aqiao"}} {
+	for _, args := range [][]string{{"daemon-reload"}, {"enable", "-q", "aline"}, {"restart", "aline"}} {
 		if err := command("systemctl", args...); err != nil {
 			return err
 		}
@@ -65,11 +65,11 @@ func cmdRemove(args []string) error {
 		return err
 	}
 	c, loadErr := loadConfig(*path)
-	_ = exec.Command("systemctl", "disable", "--now", "aqiao").Run()
+	_ = exec.Command("systemctl", "disable", "--now", "aline").Run()
 	if loadErr == nil {
 		removeInterface(c)
 	}
-	for _, p := range []string{unitPath, *path, filepath.Join(filepath.Dir(*path), "subscription"), binaryPath} {
+	for _, p := range []string{unitPath, *path, binaryPath} {
 		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 			return err
 		}

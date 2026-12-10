@@ -1,4 +1,4 @@
-module github.com/wangzexi/aqiao
+module github.com/wangzexi/aline
 
 go 1.26.0
 

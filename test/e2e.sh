@@ -1,49 +1,49 @@
 #!/bin/sh
 # End-to-end test in throwaway network namespaces: a client, a server and a machine
 # running two proxy nodes, all on one virtual switch. Nothing on the host is touched.
-#   sudo test/e2e.sh <aqiao binary> <sing-box binary>
+#   sudo test/e2e.sh <aline binary> <sing-box binary>
 set -eu
 BIN=$(realpath "$1") SINGBOX=$(realpath "$2")
-D=$(mktemp -d /tmp/aqiao-e2e.XXXXXX)
+D=$(mktemp -d /tmp/aline-e2e.XXXXXX)
 PIDS=""
 cleanup() {
 	for p in $PIDS; do kill "$p" 2>/dev/null || true; done
 	sleep 1
-	for n in b s c n; do ip netns del aqt-$n 2>/dev/null || true; done
+	for n in b s c n; do ip netns del alt-$n 2>/dev/null || true; done
 	rm -rf "$D"
 }
 trap cleanup EXIT INT TERM
-c() { ip netns exec aqt-c "$@"; }
-s() { ip netns exec aqt-s "$@"; }
+c() { ip netns exec alt-c "$@"; }
+s() { ip netns exec alt-s "$@"; }
 fail() { echo "FAIL: $*"; echo "--- client log"; tail -20 "$D/client.log"; echo "--- server log"; tail -5 "$D/server.log"; exit 1; }
 
-for n in b s c n; do ip netns add aqt-$n; ip -n aqt-$n link set lo up; done
-ip -n aqt-b link add br0 type bridge
-ip -n aqt-b link set br0 up
+for n in b s c n; do ip netns add alt-$n; ip -n alt-$n link set lo up; done
+ip -n alt-b link add br0 type bridge
+ip -n alt-b link set br0 up
 for n in s c n; do
-	ip link add nic0 netns aqt-$n type veth peer name to-$n netns aqt-b
-	ip -n aqt-b link set to-$n master br0 up
-	ip -n aqt-$n link set nic0 up
+	ip link add nic0 netns alt-$n type veth peer name to-$n netns alt-b
+	ip -n alt-b link set to-$n master br0 up
+	ip -n alt-$n link set nic0 up
 done
-ip -n aqt-s addr add 10.201.0.1/24 dev nic0
-ip -n aqt-c addr add 10.201.0.2/24 dev nic0
-ip -n aqt-n addr add 10.201.0.11/24 dev nic0
-ip -n aqt-n addr add 10.201.0.12/24 dev nic0
+ip -n alt-s addr add 10.201.0.1/24 dev nic0
+ip -n alt-c addr add 10.201.0.2/24 dev nic0
+ip -n alt-n addr add 10.201.0.11/24 dev nic0
+ip -n alt-n addr add 10.201.0.12/24 dev nic0
 
 UUID=11111111-2222-3333-4444-555555555555
 node() { echo "{\"type\":\"vless\",\"tag\":\"$1\",\"listen\":\"$2\",\"listen_port\":1001,\"users\":[{\"uuid\":\"$UUID\"}]}"; }
 echo "{\"log\":{\"level\":\"error\"},\"inbounds\":[$(node a 10.201.0.11),$(node b 10.201.0.12)]}" >"$D/nodes.json"
-ip netns exec aqt-n "$SINGBOX" run -c "$D/nodes.json" >"$D/nodes.log" 2>&1 &
+ip netns exec alt-n "$SINGBOX" run -c "$D/nodes.json" >"$D/nodes.log" 2>&1 &
 PIDS="$PIDS $!"
-printf 'vless://%s@10.201.0.11:1001?security=none#HK%%201\nvless://%s@10.201.0.12:1001?security=none#SG%%202\n' $UUID $UUID >"$D/sub"
+printf 'vless://%s@10.201.0.11:1001?security=none#HK%%201\nvless://%s@10.201.0.12:1001?security=none#SG%%202\n' $UUID $UUID >"$D/nodes.txt"
 
-s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface aqts0 --no-service >"$D/server.out"
-CODE=$(grep -o 'aqiao1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
-c "$BIN" join "$CODE" --config "$D/c/config.json" --sub "$D/sub" --interface aqtc0 --rate 20 --no-service
-# `exec` so that $! is aqiao itself
-ip netns exec aqt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
+s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface alts0 --no-service >"$D/server.out"
+CODE=$(grep -o 'aline1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
+c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes.txt" --interface altc0 --rate 20 --no-service
+# `exec` so that $! is aline itself
+ip netns exec alt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
 SERVER=$!
-ip netns exec aqt-c "$BIN" run --config "$D/c/config.json" >"$D/client.log" 2>&1 &
+ip netns exec alt-c "$BIN" run --config "$D/c/config.json" >"$D/client.log" 2>&1 &
 CLIENT=$!
 PIDS="$PIDS $SERVER $CLIENT"
 status() { c "$BIN" status --config "$D/c/config.json"; }
@@ -82,19 +82,32 @@ sleep 75
 status | sed -n 2p
 status | grep -q 'one path' || fail "still mirroring on a clean link"
 
+echo "== 7. editing the node file takes effect by itself"
+paths() { status_all | grep -cE '(direct|HK 1|SG 2)$'; }
+status_all() { c "$BIN" status --all --config "$D/c/config.json" | sed -n '/lost\/late/,/^$/p'; }
+[ "$(paths)" = 3 ] || fail "expected 3 paths before the edit"
+echo 'not a link' >>"$D/nodes.txt"
+sleep 8
+[ "$(paths)" = 3 ] || fail "a broken file must be ignored"
+sed -i '/SG%202\|not a link/d' "$D/nodes.txt"
+sleep 20
+[ "$(paths)" = 2 ] || fail "removed node is still there"
+[ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after reload"
+echo "ok"
+
 if command -v iperf3 >/dev/null; then
-	echo "== 7. throughput (shaped: 20 Mbit uplink)"
-	ip netns exec aqt-s iperf3 -s -1 -B 10.99.97.1 >/dev/null 2>&1 &
+	echo "== 8. throughput (shaped: 20 Mbit uplink)"
+	ip netns exec alt-s iperf3 -s -1 -B 10.99.97.1 >/dev/null 2>&1 &
 	PIDS="$PIDS $!"
 	sleep 1
 	c iperf3 -c 10.99.97.1 -t 5 | grep -E 'sender|receiver'
 fi
 
-echo "== 8. stopping cleans up"
+echo "== 9. stopping cleans up"
 kill -TERM $CLIENT $SERVER
 sleep 2
-c ip link show aqtc0 >/dev/null 2>&1 && fail "client interface left behind"
-s ip link show aqts0 >/dev/null 2>&1 && fail "server interface left behind"
+c ip link show altc0 >/dev/null 2>&1 && fail "client interface left behind"
+s ip link show alts0 >/dev/null 2>&1 && fail "server interface left behind"
 echo "--- client log"
 cat "$D/client.log"
 echo "ALL PASSED"

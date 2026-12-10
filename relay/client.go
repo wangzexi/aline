@@ -351,7 +351,7 @@ type PathStatus struct {
 	Bad    float64 `json:"bad_percent"`
 }
 
-// Status is a snapshot for `aqiao status`.
+// Status is a snapshot for `aline status`.
 type Status struct {
 	Primary     string       `json:"primary"`
 	Secondary   string       `json:"secondary"`

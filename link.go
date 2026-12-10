@@ -88,7 +88,7 @@ func sharePort(c Config, add bool) error {
 		return nil
 	}
 	rule := []string{"PREROUTING", "-p", "udp", "--dport", strconv.Itoa(c.SharePort),
-		"-m", "string", "--algo", "bm", "--string", "AQIAO",
+		"-m", "string", "--algo", "bm", "--string", "ALINE",
 		"-m", "comment", "--comment", c.Interface,
 		"-j", "REDIRECT", "--to-ports", strconv.Itoa(c.Listen)}
 	run := func(op string) error {

@@ -47,7 +47,7 @@ func NewDialer(ctx context.Context, nodes []Node) (*Dialer, error) {
 	if err != nil {
 		return nil, err
 	}
-	// register only what subscriptions need, to keep the binary small
+	// register only the protocols nodes can use, to keep the binary small
 	out := outbound.NewRegistry()
 	direct.RegisterOutbound(out)
 	vless.RegisterOutbound(out)

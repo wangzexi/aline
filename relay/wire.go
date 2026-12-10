@@ -15,7 +15,7 @@ import (
 )
 
 // Magic starts every relay packet; a firewall rule may match it to share a port.
-const Magic = "AQIAO\x01"
+const Magic = "ALINE\x01"
 
 const (
 	SmallMax   = 300  // packets up to this size are always duplicated

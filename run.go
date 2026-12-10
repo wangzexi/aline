@@ -1,45 +1,48 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"log"
 	"net"
 	"net/netip"
 	"os"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	"github.com/wangzexi/aqiao/proxy"
-	"github.com/wangzexi/aqiao/relay"
+	"github.com/wangzexi/aline/proxy"
+	"github.com/wangzexi/aline/relay"
 	"golang.zx2c4.com/wireguard/wgctrl"
 )
 
 const (
 	keepaliveInterval = 15 * time.Second
-	maxNodes          = 64 // idle paths cost only a tiny probe every 2 s
-	refreshEvery      = 24 * time.Hour
+	nodeCheckEvery    = 5 * time.Second
 )
 
-var errNodesChanged = errors.New("subscription changed, restarting to use the new nodes")
+var errNodesChanged = errors.New("node file changed")
 
 type packet struct {
 	path *relay.Path // nil: from the local WireGuard
 	data []byte
 }
 
-func run(ctx context.Context, c Config, configPath string) error {
+func run(ctx context.Context, c Config) error {
 	defer removeInterface(c)
 	if c.Role == "server" {
 		return runServer(ctx, c)
 	}
-	return runClient(ctx, c, configPath)
+	for {
+		err := runClient(ctx, c)
+		if !errors.Is(err, errNodesChanged) {
+			return err
+		}
+		log.Printf("%s changed, reconnecting with the new nodes", c.Nodes)
+	}
 }
 
 // read pumps datagrams from a socket into fn until the socket is closed.
@@ -106,49 +109,65 @@ func runServer(ctx context.Context, c Config) error {
 	}
 }
 
-// loadNodes fetches the subscription, falling back to the last good copy.
-func loadNodes(c Config, configPath string) ([]proxy.Node, error) {
-	if c.Subscription == "" {
-		return nil, nil
+// loadNodes reads the node file. It returns the good nodes even if some line is bad.
+func loadNodes(file string) ([]proxy.Node, []byte, error) {
+	if file == "" {
+		return nil, nil, nil
 	}
-	filter := c.Filter
-	if filter == "" {
-		filter = proxy.DefaultFilter
-	}
-	re, err := regexp.Compile(filter)
+	data, err := os.ReadFile(file)
 	if err != nil {
-		return nil, fmt.Errorf("filter: %w", err)
+		return nil, nil, err
 	}
-	server, err := netip.ParseAddrPort(c.Server)
-	if err != nil {
-		return nil, err
-	}
-	cache := filepath.Join(filepath.Dir(configPath), "subscription")
-	data, err := proxy.Fetch(c.Subscription)
-	nodes := proxy.Parse(data)
-	if err == nil && len(nodes) > 0 {
-		_ = os.WriteFile(cache, data, 0o600)
-	} else {
-		if err == nil {
-			err = errors.New("no usable nodes in subscription")
-		}
-		old, cacheErr := os.ReadFile(cache)
-		if cacheErr != nil {
-			return nil, err
-		}
-		log.Printf("%v; using the saved copy", err)
-		nodes = proxy.Parse(old)
-	}
-	return proxy.Select(nodes, re, server.Addr().String(), maxNodes), nil
+	nodes, err := proxy.ParseNodes(data)
+	return nodes, data, err
 }
 
-func nodeNames(nodes []proxy.Node) string {
+// checkNodes makes sure sing-box accepts the nodes.
+func checkNodes(ctx context.Context, nodes []proxy.Node) error {
+	if len(nodes) == 0 {
+		return nil
+	}
+	d, err := proxy.NewDialer(ctx, nodes)
+	if err != nil {
+		return err
+	}
+	return d.Close()
+}
+
+func nodeKeys(nodes []proxy.Node) string {
 	var s []string
 	for _, n := range nodes {
-		s = append(s, n.Name+"@"+n.Host)
+		s = append(s, n.Key())
 	}
 	slices.Sort(s)
 	return strings.Join(s, "\n")
+}
+
+// watchNodes returns once the file holds a different, usable list of nodes.
+// A file that is missing or has a mistake in it is left alone: the old list stays.
+func watchNodes(ctx context.Context, file string, seen []byte, current []proxy.Node) bool {
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(nodeCheckEvery):
+		}
+		nodes, data, err := loadNodes(file)
+		if data == nil || bytes.Equal(data, seen) {
+			continue
+		}
+		seen = data
+		if err == nil {
+			err = checkNodes(ctx, nodes)
+		}
+		if err != nil {
+			log.Printf("%s changed but has a problem, keeping the old nodes: %v", file, err)
+			continue
+		}
+		if nodeKeys(nodes) != nodeKeys(current) {
+			return true
+		}
+	}
 }
 
 // carry keeps one path's connection open, redialing when it breaks or goes silent.
@@ -213,12 +232,12 @@ func carry(ctx context.Context, dial func(context.Context) (net.Conn, error), co
 	}
 }
 
-func runClient(ctx context.Context, c Config, configPath string) error {
+func runClient(ctx context.Context, c Config) error {
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
-	nodes, err := loadNodes(c, configPath)
+	nodes, seen, err := loadNodes(c.Nodes)
 	if err != nil {
-		log.Printf("%v; using the direct path only", err)
+		log.Printf("node file: %v", err)
 	}
 	local, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -290,21 +309,18 @@ func runClient(ctx context.Context, c Config, configPath string) error {
 		from netip.AddrPort
 	}
 	fromWG := make(chan localPacket, 1024)
-	go read(local, func(d []byte, from netip.AddrPort) { fromWG <- localPacket{d, from} })
+	go read(local, func(d []byte, from netip.AddrPort) {
+		select {
+		case fromWG <- localPacket{d, from}:
+		case <-ctx.Done():
+		}
+	})
 
 	changed := make(chan struct{})
-	if c.Subscription != "" {
+	if c.Nodes != "" {
 		go func() {
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(refreshEvery):
-				}
-				if fresh, err := loadNodes(c, configPath); err == nil && nodeNames(fresh) != nodeNames(nodes) {
-					close(changed)
-					return
-				}
+			if watchNodes(ctx, c.Nodes, seen, nodes) {
+				close(changed)
 			}
 		}()
 	}

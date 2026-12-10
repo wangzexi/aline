@@ -13,13 +13,13 @@ import (
 )
 
 const (
-	defaultConfig = "/etc/aqiao/config.json"
+	defaultConfig = "/etc/aline/config.json"
 	// the two ends of the cable
 	serverIP = "10.99.97.1"
 	clientIP = "10.99.97.2"
 )
 
-// Config is everything `aqiao run` needs. It holds private keys.
+// Config is everything `aline run` needs. It holds private keys.
 type Config struct {
 	Role      string  `json:"role"` // "server" or "client"
 	Interface string  `json:"interface"`
@@ -36,9 +36,8 @@ type Config struct {
 	Code      string `json:"code,omitempty"`
 
 	// client
-	Server       string `json:"server,omitempty"` // public ip:port
-	Subscription string `json:"subscription,omitempty"`
-	Filter       string `json:"filter,omitempty"`
+	Server string `json:"server,omitempty"` // public ip:port
+	Nodes  string `json:"nodes,omitempty"`  // file with one proxy link per line
 }
 
 // joinCode is what the server hands to the client.
@@ -49,7 +48,7 @@ type joinCode struct {
 	RelayKey  string `json:"r"`
 }
 
-const codePrefix = "aqiao1."
+const codePrefix = "aline1."
 
 func (j joinCode) String() string {
 	b, _ := json.Marshal(j)
@@ -60,7 +59,7 @@ func parseCode(s string) (joinCode, error) {
 	var j joinCode
 	rest, ok := strings.CutPrefix(strings.TrimSpace(s), codePrefix)
 	if !ok {
-		return j, errors.New("not an aqiao join code")
+		return j, errors.New("not an aline join code")
 	}
 	b, err := base64.RawURLEncoding.DecodeString(rest)
 	if err == nil {

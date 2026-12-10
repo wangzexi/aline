@@ -1,4 +1,4 @@
-// aqiao is a virtual network cable between two Linux machines that stays good
+// aline is a virtual network cable between two Linux machines that stays good
 // over a bad link.
 package main
 
@@ -16,22 +16,23 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/wangzexi/aqiao/relay"
+	"github.com/wangzexi/aline/relay"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
-const usage = `aqiao — a virtual network cable between two Linux machines
+const usage = `aline — a virtual network cable between two Linux machines
 
-  aqiao server                          on the far end; prints a join code
-  aqiao join <code> [--sub <url>]       on the near end; plugs the cable in
-  aqiao status                          which paths are in use
-  aqiao remove                          unplug and uninstall
+  aline server                          on the far end; prints a join code
+  aline join <code> [--nodes <file>]    on the near end; plugs the cable in
+  aline status                          which paths are in use
+  aline remove                          unplug and uninstall
 
 Add -h after a command to see its options.
 `
@@ -62,13 +63,13 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "aqiao:", err)
+		fmt.Fprintln(os.Stderr, "aline:", err)
 		os.Exit(1)
 	}
 }
 
 func flags(name string) (*flag.FlagSet, *string) {
-	f := flag.NewFlagSet("aqiao "+name, flag.ExitOnError)
+	f := flag.NewFlagSet("aline "+name, flag.ExitOnError)
 	return f, f.String("config", defaultConfig, "config file")
 }
 
@@ -99,7 +100,7 @@ func cmdServer(args []string) error {
 	port := f.Int("port", 47975, "UDP port to listen on; open it in the firewall")
 	share := f.Int("share-port", 0, "also accept on this already-open UDP port, e.g. 41641 used by Tailscale")
 	rate := f.Float64("rate", 0, "limit what this machine sends, in Mbit/s")
-	iface := f.String("interface", "aqiao0", "network interface name")
+	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
 	f.Parse(args)
 	if err := needRoot(); err != nil {
@@ -111,7 +112,7 @@ func cmdServer(args []string) error {
 	case err == nil && c.Role == "server":
 		fmt.Println("Already set up; this is the same join code as before.")
 	case err == nil:
-		return fmt.Errorf("%s is already set up as a %s; run `aqiao remove` first", *path, c.Role)
+		return fmt.Errorf("%s is already set up as a %s; run `aline remove` first", *path, c.Role)
 	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	default:
@@ -154,7 +155,7 @@ func cmdServer(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("\nOn the other machine, run (the code is a secret):\n\n  sudo aqiao join %s\n\n", c.Code)
+	fmt.Printf("\nOn the other machine, run (the code is a secret):\n\n  sudo aline join %s\n\n", c.Code)
 	fmt.Printf("It will reach this machine at %s over UDP; make sure the firewall allows it.\n", j.Server)
 	return nil
 }
@@ -165,10 +166,9 @@ func cmdJoin(args []string) error {
 		code, args = args[0], args[1:]
 	}
 	f, path := flags("join")
-	sub := f.String("sub", "", "proxy subscription (URL or file) providing extra paths")
-	filter := f.String("filter", "", "regexp choosing nodes by name (default: HK, SG, JP, TW)")
+	nodesFile := f.String("nodes", "", "file with one vless:// or anytls:// link per line, as extra paths; edits apply by themselves")
 	rate := f.Float64("rate", 0, "uplink of this machine in Mbit/s; keeps latency low under load")
-	iface := f.String("interface", "aqiao0", "network interface name")
+	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
 	f.Parse(args)
 	if code == "" {
@@ -182,7 +182,7 @@ func cmdJoin(args []string) error {
 		return err
 	}
 	if old, err := loadConfig(*path); err == nil && old.Role == "server" {
-		return fmt.Errorf("%s is already set up as a server; run `aqiao remove` first", *path)
+		return fmt.Errorf("%s is already set up as a server; run `aline remove` first", *path)
 	}
 	key, err := wgtypes.ParseKey(j.ClientKey)
 	if err != nil {
@@ -190,13 +190,19 @@ func cmdJoin(args []string) error {
 	}
 	c := Config{Role: "client", Interface: *iface, Address: clientIP, Peer: serverIP,
 		Key: key.String(), PeerKey: j.ServerPub, RelayKey: j.RelayKey, Rate: *rate,
-		Server: j.Server, Subscription: *sub, Filter: *filter}
-	if c.Subscription != "" {
-		nodes, err := loadNodes(c, *path+".tmp")
-		if err != nil {
+		Server: j.Server}
+	if *nodesFile != "" {
+		if c.Nodes, err = filepath.Abs(*nodesFile); err != nil {
 			return err
 		}
-		fmt.Printf("Subscription OK, using %d nodes.\n", len(nodes))
+		nodes, _, err := loadNodes(c.Nodes)
+		if err == nil {
+			err = checkNodes(context.Background(), nodes)
+		}
+		if err != nil {
+			return fmt.Errorf("%s: %w", c.Nodes, err)
+		}
+		fmt.Printf("Using %d nodes from %s.\n", len(nodes), c.Nodes)
 	}
 	if err := c.save(*path); err != nil {
 		return err
@@ -217,7 +223,7 @@ func cmdJoin(args []string) error {
 		}
 	}
 	fmt.Println()
-	return errors.New("installed, but no answer yet; check the server's firewall, then `aqiao status`")
+	return errors.New("installed, but no answer yet; check the server's firewall, then `aline status`")
 }
 
 func cmdRun(args []string) error {
@@ -232,7 +238,7 @@ func cmdRun(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return run(ctx, c, *path)
+	return run(ctx, c)
 }
 
 func cmdStatus(args []string) error {
@@ -259,7 +265,7 @@ func cmdStatus(args []string) error {
 	}
 	b, err := os.ReadFile(c.statusPath())
 	if err != nil {
-		return errors.New("service is not running; see `journalctl -u aqiao`")
+		return errors.New("service is not running; see `journalctl -u aline`")
 	}
 	var s relay.Status
 	if err := json.Unmarshal(b, &s); err != nil {
