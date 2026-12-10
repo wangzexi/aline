@@ -15,7 +15,7 @@ sudo ./aline server
 它会打印一条带加入码的命令。记得在防火墙放行 UDP 47975（可用 `--port` 改）。在国内那台机器上运行它：
 
 ```
-sudo ./aline join <加入码> --nodes nodes.txt
+sudo ./aline join <加入码> --nodes nodes.json
 ```
 
 看状态、卸载：
@@ -29,27 +29,24 @@ sudo aline remove
 
 ### 节点
 
-节点用来当额外的路。写在一个文本文件里，一行一个，`#` 开头是注释。每行是下面两种之一：
+节点用来当额外的路。节点文件就是 sing-box 的配置格式，aline 只读里面 `outbounds` 的代理节点，其他内容忽略，所以现成的 sing-box 配置可以直接用。`tag` 是显示的名字。
 
-**分享链接**，支持 `vless` `vmess` `trojan` `ss` `anytls` `hysteria2`（或 `hy2`）`tuic` `socks5`：
-
-```
-anytls://密码@hk.example.com:443#香港
-vless://uuid@sg.example.com:443?security=reality&sni=...&pbk=...&sid=...#新加坡
-ss://base64(加密方式:密码)@jp.example.com:8388#日本
-```
-
-**sing-box 的 outbound**（一行一个 JSON），链接表达不了的配置用它，`tag` 是名字：
-
-```
-{"type":"trojan","tag":"美国","server":"us.example.com","server_port":443,"password":"...","tls":{"enabled":true}}
+```json
+{
+  "outbounds": [
+    {"type": "anytls", "tag": "香港", "server": "hk.example.com", "server_port": 443,
+     "password": "...", "tls": {"enabled": true}},
+    {"type": "shadowsocks", "tag": "日本", "server": "jp.example.com", "server_port": 8388,
+     "method": "aes-128-gcm", "password": "..."}
+  ]
+}
 ```
 
-也可以直接给一个现成的 sing-box 配置文件，aline 只取里面的代理节点。
+各协议的写法见 [sing-box 文档](https://sing-box.sagernet.org/configuration/outbound/)。节点得支持转发 UDP，不支持 `detour`（链式代理）。
 
-节点得支持转发 UDP。改完文件几秒后自动生效，写错了就继续用原来的。服务直接读这个文件，所以放在固定位置（比如 `/etc/aline/nodes.txt`）。不给 `--nodes` 就只走公网直连。
+改完文件几秒后自动生效，写错了就继续用原来的。服务直接读这个文件，所以放在固定位置（比如 `/etc/aline/nodes.json`）。不给 `--nodes` 就只走公网直连。
 
-aline 不解析订阅。想跟着订阅更新，写个定时脚本生成这个文件即可。
+aline 不解析订阅和分享链接。想跟着订阅更新，写个定时脚本生成这个文件即可。
 
 ### 常用选项
 

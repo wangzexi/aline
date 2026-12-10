@@ -27,7 +27,7 @@ type Config struct {
 
 	// client
 	Server string `json:"server,omitempty"` // public ip:port
-	Nodes  string `json:"nodes,omitempty"`  // file listing proxy nodes
+	Nodes  string `json:"nodes,omitempty"`  // sing-box config listing proxy nodes
 }
 
 // The two ends of the cable.

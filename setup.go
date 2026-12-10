@@ -115,7 +115,7 @@ func cmdJoin(args []string) error {
 		code, args = args[0], args[1:]
 	}
 	f, path := flags("join")
-	nodes := f.String("nodes", "", "proxy nodes to use as extra paths: share links or sing-box outbounds; edits apply by themselves")
+	nodes := f.String("nodes", "", "sing-box config whose proxy outbounds are used as extra paths; edits apply by themselves")
 	iface := f.String("interface", "aline0", "network interface name")
 	noService := f.Bool("no-service", false, "only write the config")
 	f.Parse(args)

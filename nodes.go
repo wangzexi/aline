@@ -14,8 +14,7 @@ import (
 	"github.com/wangzexi/aline/proxy"
 )
 
-// loadNodes reads the node file, returning its content too. If some line is bad
-// it returns the good nodes along with the error. No file means no nodes.
+// loadNodes reads the node file, returning its content too. No file means no nodes.
 func loadNodes(file string) ([]proxy.Node, []byte, error) {
 	if file == "" {
 		return nil, nil, nil

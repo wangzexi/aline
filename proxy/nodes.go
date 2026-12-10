@@ -1,13 +1,12 @@
-// Package proxy turns a node list into sing-box outbounds and dials UDP through them.
+// Package proxy takes proxy nodes from a sing-box config and dials UDP through them.
 package proxy
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
+
+	"github.com/sagernet/sing/common/json"
 )
 
 // Node is one proxy server.
@@ -20,89 +19,41 @@ type Node struct {
 // Key identifies everything about a node, to notice when a list really changed.
 func (n Node) Key() string { return fmt.Sprint(n.Name, n.outbound) }
 
-// ParseNodes reads a node list in either of two shapes:
-//
-//   - one node per line: a share link (see parseLink) or a sing-box outbound as
-//     JSON. Blank lines and lines starting with # are ignored.
-//   - a sing-box config file, or its "outbounds" array, as one JSON document.
-//
-// It returns every good node, and an error naming the first bad one by position
-// only, because nodes contain passwords.
-func ParseNodes(data []byte) ([]Node, error) {
-	if outbounds, ok := document(data); ok {
-		var nodes []Node
-		for _, o := range outbounds {
-			// a config also lists things that are not proxy servers
-			if n, err := fromOutbound(o); err == nil {
-				nodes = append(nodes, n)
-			}
-		}
-		if len(nodes) == 0 {
-			return nil, errors.New("no proxy outbounds in this config")
-		}
-		return nodes, nil
-	}
-	var nodes []Node
-	var bad error
-	for i, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		var n Node
-		var err error
-		if strings.HasPrefix(line, "{") {
-			var o map[string]any
-			if err = json.Unmarshal([]byte(strings.TrimSuffix(line, ",")), &o); err == nil {
-				n, err = fromOutbound(o)
-			}
-		} else {
-			n, err = parseLink(line)
-		}
-		if err == nil {
-			nodes = append(nodes, n)
-		} else if bad == nil {
-			bad = fmt.Errorf("line %d is not a share link or a sing-box outbound", i+1)
-		}
-	}
-	return nodes, bad
-}
+// not proxy servers, though a config lists them among its outbounds
+var others = []string{"direct", "block", "dns", "selector", "urltest"}
 
-// document recognises a whole config or an array of outbounds.
-func document(data []byte) ([]map[string]any, bool) {
-	data = bytes.TrimSpace(data)
-	var list []map[string]any
-	if json.Unmarshal(data, &list) == nil {
-		return list, true
-	}
+// ParseNodes reads the proxy servers among the "outbounds" of a sing-box config.
+// The rest of the config is ignored. Comments are allowed, as in sing-box.
+func ParseNodes(data []byte) ([]Node, error) {
 	var config struct {
 		Outbounds []map[string]any `json:"outbounds"`
 	}
-	if json.Unmarshal(data, &config) == nil && config.Outbounds != nil {
-		return config.Outbounds, true
+	if err := json.Unmarshal(data, &config); err != nil {
+		// the parser's message may quote the file, which contains passwords
+		return nil, errors.New(`not valid JSON; expected a sing-box config: {"outbounds": [...]}`)
 	}
-	return nil, false
-}
-
-// fromOutbound takes a sing-box outbound as is; its tag becomes the name.
-func fromOutbound(o map[string]any) (Node, error) {
-	kind, _ := o["type"].(string)
-	server, _ := o["server"].(string)
-	if kind == "" || server == "" || slices.Contains([]string{"direct", "block", "dns", "selector", "urltest"}, kind) {
-		return Node{}, errors.New("not a proxy server")
-	}
-	if o["detour"] != nil {
-		return Node{}, errors.New("chained outbounds are not supported")
-	}
-	name, _ := o["tag"].(string)
-	if name == "" {
-		name = kind + " " + server
-	}
-	clean := map[string]any{}
-	for k, v := range o {
-		if k != "tag" {
-			clean[k] = v
+	var nodes []Node
+	for i, o := range config.Outbounds {
+		kind, _ := o["type"].(string)
+		if slices.Contains(others, kind) {
+			continue
 		}
+		server, _ := o["server"].(string)
+		if kind == "" || server == "" {
+			return nil, fmt.Errorf(`outbound %d needs a "type" and a "server"`, i+1)
+		}
+		if o["detour"] != nil {
+			return nil, fmt.Errorf(`outbound %d uses "detour", which is not supported`, i+1)
+		}
+		name, _ := o["tag"].(string)
+		if name == "" {
+			name = kind + " " + server
+		}
+		delete(o, "tag")
+		nodes = append(nodes, Node{Name: name, Host: server, outbound: o})
 	}
-	return Node{Name: name, Host: server, outbound: clean}, nil
+	if len(nodes) == 0 {
+		return nil, errors.New(`no proxy servers in "outbounds"`)
+	}
+	return nodes, nil
 }

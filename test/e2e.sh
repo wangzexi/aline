@@ -39,15 +39,21 @@ cat >"$D/nodes.json" <<EOF
 EOF
 ip netns exec alt-n "$SINGBOX" run -c "$D/nodes.json" >"$D/nodes.log" 2>&1 &
 PIDS="$PIDS $!"
-# one node of each kind of line: a share link and a sing-box outbound
-cat >"$D/nodes.txt" <<EOF
-vless://$UUID@10.201.0.11:1001?security=none#HK%201
-{"type": "shadowsocks", "tag": "SG 2", "server": "10.201.0.12", "server_port": 1001, "method": "aes-128-gcm", "password": "test-password"}
+# written like a sing-box config; the "direct" entry must be ignored
+nodes() { # the second node only if $1 is "both"
+	cat <<EOF
+{"outbounds": [
+  {"type": "direct", "tag": "ignored"},
+  {"type": "vless", "tag": "HK 1", "server": "10.201.0.11", "server_port": 1001, "uuid": "$UUID"}
 EOF
+	[ "$1" != both ] || echo '  ,{"type": "shadowsocks", "tag": "SG 2", "server": "10.201.0.12", "server_port": 1001, "method": "aes-128-gcm", "password": "test-password"}'
+	echo ']}'
+}
+nodes both >"$D/nodes-client.json"
 
 s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface alts0 --no-service >"$D/server.out"
 CODE=$(grep -o 'aline1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
-c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes.txt" --interface altc0 --no-service
+c "$BIN" join "$CODE" --config "$D/c/config.json" --nodes "$D/nodes-client.json" --interface altc0 --no-service
 # `exec` so that $! is aline itself
 ip netns exec alt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
 SERVER=$!
@@ -94,10 +100,10 @@ echo "== 7. editing the node file takes effect by itself"
 paths() { status_all | grep -cE '(direct|HK 1|SG 2)$'; }
 status_all() { c "$BIN" status --all --config "$D/c/config.json" | sed -n '/lost\/late/,/^$/p'; }
 [ "$(paths)" = 3 ] || fail "expected 3 paths before the edit"
-echo 'not a link' >>"$D/nodes.txt"
+echo 'not json' >>"$D/nodes-client.json"
 sleep 8
 [ "$(paths)" = 3 ] || fail "a broken file must be ignored"
-sed -i '/SG 2\|not a link/d' "$D/nodes.txt"
+nodes one >"$D/nodes-client.json"
 sleep 20
 [ "$(paths)" = 2 ] || fail "removed node is still there"
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after reload"
