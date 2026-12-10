@@ -98,7 +98,7 @@ func printStatus(s relay.Status, all bool) {
 		fmt.Printf(" %s %s    %s  %s\n", mark, delay, bad, p.Name)
 	}
 	if !all && total > open {
-		fmt.Printf("   and %d more, tried one a minute (--all lists them)\n", total-open)
+		fmt.Printf("   and %d more, two of them tried every minute (--all lists them)\n", total-open)
 	}
 	if n := len(s.Swaps); n > 0 {
 		fmt.Println("\nrecent changes")

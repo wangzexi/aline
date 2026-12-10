@@ -1,19 +1,23 @@
 package relay
 
-import "time"
+import (
+	"cmp"
+	"slices"
+	"time"
+)
 
-// Of all the paths only a few are connected: the two in use and three spares.
-// It starts with any two, adds the spares one by one, and from then on connects
-// one of the others every minute on trial, which stays if it beats the worst
-// spare. So the choice gets better over time, and everything else costs nothing,
-// however long the list is.
+// Of all the paths only a few are connected: two in use and two spares. Every
+// minute two more are drawn at random, and the best two of those four stay on as
+// spares. A spare that keeps beating a path in use takes its place. So the choice
+// gets better over time, and everything else costs nothing, however long the
+// list is.
 
 const (
-	poolSize   = 5                // two in use and three spares
-	fillEvery  = 10 * time.Second // while there are empty places
-	trialEvery = time.Minute      // once they are all taken
+	spareCount = 2
+	drawCount  = 2
+	drawEvery  = time.Minute
 	trialTime  = 8 * time.Second  // to connect and answer
-	retryAfter = 30 * time.Second // before the same path is tried again
+	retryAfter = 30 * time.Second // before the same path is drawn again
 	spareProbe = 30 * time.Second
 	startup    = 10 * time.Second // a path just connected is probed often
 	margin     = 10               // a newcomer must be this many ms better to stay
@@ -43,98 +47,101 @@ func (c *Client) quiet(now time.Time) bool {
 
 // manage decides which paths are connected.
 func (c *Client) manage(now time.Time) {
+	spares, trials, waiting, duds := 0, 0, 0, 0
 	for _, p := range c.paths {
+		if !p.connected || c.isActive(p) || p.retired {
+			continue
+		}
+		answered := p.proven()
 		switch {
-		case !p.connected || c.isActive(p):
-		case p.trial:
-			if rtts, _ := p.quality(); len(rtts) >= proven && !p.meter.failed {
-				c.admit(p, now)
-			} else if now.Sub(p.since) > trialTime {
-				c.shut(p, now)
-				c.nextTrial = now // that one is no good: try another at once
+		case p.meter.failed || (p.trial && !answered && now.Sub(p.since) > trialTime):
+			if p.trial {
+				duds++
 			}
-		case p.meter.failed:
+			c.shut(p, now)
+			continue
+		case !p.trial:
+			spares++
+		default:
+			trials++
+			if !answered {
+				waiting++
+			}
+		}
+	}
+	// one drawn that does not answer is made up for at once
+	for ; duds > 0 && c.draw(now); duds-- {
+		trials++
+		waiting++
+	}
+	if trials > 0 && waiting == 0 {
+		c.keepBest(now)
+		return
+	}
+	// a place for a spare is never left empty
+	for ; spares+trials < spareCount && c.draw(now); trials++ {
+	}
+	if trials == 0 && !now.Before(c.nextDraw) {
+		c.nextDraw = now.Add(drawEvery)
+		for range drawCount {
+			c.draw(now)
+		}
+	}
+}
+
+func (p *Path) proven() bool {
+	rtts, _ := p.quality()
+	return len(rtts) >= proven && !p.meter.failed
+}
+
+// keepBest ends a round: of the spares and the newcomers, the best stay.
+func (c *Client) keepBest(now time.Time) {
+	var all []*Path
+	for _, p := range c.paths {
+		if p.connected && !c.isActive(p) && !p.retired {
+			all = append(all, p)
+		}
+	}
+	rank := func(p *Path) float64 {
+		if p.trial {
+			return p.score() + margin
+		}
+		return p.score()
+	}
+	slices.SortStableFunc(all, func(a, b *Path) int { return cmp.Compare(rank(a), rank(b)) })
+	for i, p := range all {
+		if i < spareCount {
+			p.trial = false
+		} else {
 			c.shut(p, now)
 		}
 	}
-	members, trials := 0, 0
-	for _, p := range c.paths {
-		if p.connected && !p.retired {
-			members++
-			if p.trial {
-				trials++
-			}
-		}
-	}
-	// something in use is failing or going away: fill every place at once
-	if c.quiet(now) || c.active[0].retired || c.active[1].retired {
-		for ; members < poolSize && c.try(now); members++ {
-		}
-		return
-	}
-	// otherwise there is no hurry: one at a time
-	if trials == 0 && !now.Before(c.nextTrial) && c.try(now) && members+1 < poolSize {
-		c.nextTrial = now.Add(fillEvery)
-	}
 }
 
-// admit ends a successful trial: the newcomer stays if there is room, or in place
-// of the worst spare if it is better.
-func (c *Client) admit(p *Path, now time.Time) {
-	p.trial = false
-	members := 0
-	var worst *Path
-	for _, q := range c.paths {
-		if !q.connected || q.trial || q.retired {
-			continue
-		}
-		members++
-		if q != p && !c.isActive(q) && (worst == nil || q.score() > worst.score()) {
-			worst = q
-		}
-	}
-	switch {
-	case members <= poolSize:
-	case worst != nil && p.score() < worst.score()-margin:
-		c.shut(worst, now)
-	default:
-		c.shut(p, now)
-	}
-}
-
-// try connects the next path in turn on trial, preferring an entry not already
-// represented. It reports whether there was one to try.
-func (c *Client) try(now time.Time) bool {
-	entries := map[string]bool{}
-	for _, p := range c.paths {
-		if p.connected {
-			entries[p.Entry] = true
-		}
-	}
+// draw connects one more path on trial, picked at random: each gets one turn
+// before any gets a second. It reports whether there was one to draw.
+func (c *Client) draw(now time.Time) bool {
 	// while a path in use is silent, anything is worth another try
 	urgent := c.quiet(now)
-	var next *Path
-	at := 0
-	for i := range c.paths {
-		j := (c.turn + 1 + i) % len(c.paths)
-		p := c.paths[j]
-		if p.connected || p.retired || (!urgent && !p.since.IsZero() && now.Sub(p.since) < retryAfter) {
-			continue
-		}
-		if next == nil || (entries[next.Entry] && !entries[p.Entry]) {
-			next, at = p, j
-		}
-		if !entries[p.Entry] {
-			break
-		}
+	free := func(p *Path) bool {
+		return !p.connected && !p.retired && (urgent || p.since.IsZero() || now.Sub(p.since) >= retryAfter)
 	}
-	if next == nil {
-		return false
+	for refilled := false; ; {
+		for i, p := range c.bag {
+			if free(p) && slices.Contains(c.paths, p) {
+				c.bag = slices.Delete(c.bag, i, i+1)
+				p.trial = true
+				c.open(p, now)
+				return true
+			}
+		}
+		if refilled {
+			return false
+		}
+		refilled = true
+		c.bag = slices.Clone(c.paths)
+		c.rng.Shuffle(len(c.bag), func(i, j int) { c.bag[i], c.bag[j] = c.bag[j], c.bag[i] })
 	}
-	c.turn, c.nextTrial = at, now.Add(trialEvery)
-	next.trial = true
-	c.open(next, now)
-	return true
 }
 
 // probe measures the connected paths that data is not measuring.

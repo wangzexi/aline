@@ -2,6 +2,7 @@ package relay
 
 import (
 	"errors"
+	"math/rand/v2"
 	"time"
 )
 
@@ -20,9 +21,10 @@ type Client struct {
 	rate     autoRate
 
 	start, nextRound, nextSearch, nextRebalance time.Time
-	nextTrial, lastSwap                         time.Time
-	turn                                        int // which path was last tried
-	streak                                      int // rebalance rounds in a row that found something better
+	nextDraw, lastSwap                          time.Time
+	rng                                         *rand.Rand
+	bag                                         []*Path // those still to be drawn this time round
+	streak                                      int     // rebalance rounds in a row that found something better
 	swaps                                       []string
 }
 
@@ -35,7 +37,8 @@ func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 		Deliver: func([]byte) {}, OnLimit: func(float64) {}, Logf: func(string, ...any) {},
 		codec: codec{key},
 		epoch: uint32(now.Unix()), announce: true,
-		start: now, nextRebalance: now.Add(5 * time.Second),
+		start: now, nextRebalance: now.Add(5 * time.Second), nextDraw: now.Add(drawEvery),
+		rng: rand.New(rand.NewPCG(uint64(now.UnixNano()), 0)),
 	}
 	for _, p := range paths {
 		c.add(p)

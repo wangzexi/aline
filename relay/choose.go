@@ -85,7 +85,9 @@ func (c *Client) rebalance(now time.Time) {
 	if c.active[1].score() > c.active[0].score() {
 		worst = 1
 	}
-	spare := c.bestSpare(c.active[1-worst], c.usable(now))
+	// only one that has lasted a round as a spare, not just looked good once
+	usable := c.usable(now)
+	spare := c.bestSpare(c.active[1-worst], func(p *Path) bool { return usable(p) && now.Sub(p.since) >= drawEvery })
 	if spare == nil {
 		c.streak = 0
 		return

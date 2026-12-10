@@ -164,7 +164,7 @@ func TestIdleLinkIsNearlySilent(t *testing.T) {
 	m.run(time.Minute)
 	before := m.packets
 	m.run(5 * time.Minute)
-	// the 3 spares every 30 s, and one other tried every minute
+	// the 2 spares every 30 s, and 2 others tried every minute
 	if n := m.packets - before; n > 150 {
 		t.Fatalf("%d packets in 5 idle minutes with 20 paths", n)
 	}
@@ -375,14 +375,22 @@ func TestOnlyAFewAreConnected(t *testing.T) {
 		delays = append(delays, 60*msec)
 	}
 	m := newSim(t, delays...)
-	for range 600 {
+	seen := map[string]bool{}
+	for range 1800 {
 		m.run(time.Second)
-		if len(m.open) > poolSize+1 {
-			t.Fatalf("%d paths connected at %s", len(m.open), m.now.Sub(m.c.start))
+		if n := len(m.open); n > 2+spareCount+drawCount {
+			t.Fatalf("%d paths connected at %s", n, m.now.Sub(m.c.start))
+		}
+		for name := range m.open {
+			seen[name] = true
 		}
 	}
-	if len(m.open) < poolSize {
-		t.Fatalf("only %d paths connected", len(m.open))
+	if n := len(m.open); n < 2+spareCount {
+		t.Fatalf("only %d paths connected", n)
+	}
+	// drawn at random, but everyone gets a turn
+	if len(seen) != len(delays) {
+		t.Fatalf("only %d of %d paths were ever tried in half an hour", len(seen), len(delays))
 	}
 	if m.stray != 0 {
 		t.Fatalf("%d datagrams sent on paths that were not connected", m.stray)
@@ -413,16 +421,16 @@ func TestDeadNodesArePassedOver(t *testing.T) {
 	for i := range 25 {
 		m.loss[i] = 1
 	}
-	m.run(time.Minute)
+	m.run(2 * time.Minute)
 	for _, p := range m.c.active {
 		if m.loss[p.id] == 1 {
-			t.Fatalf("still on a dead path after a minute: %v", m.using())
+			t.Fatalf("still on a dead path after two minutes: %v", m.using())
 		}
 	}
 }
 
-// it uses the first two straight away and adds the spares one by one
-func TestStartsSmallAndFillsUpSlowly(t *testing.T) {
+// it uses the first two straight away and soon has its spares
+func TestStartsWithTheFirstTwo(t *testing.T) {
 	var delays []time.Duration
 	for range 20 {
 		delays = append(delays, 60*msec)
@@ -432,12 +440,9 @@ func TestStartsSmallAndFillsUpSlowly(t *testing.T) {
 	if _, up, down := m.send(10, 100); up < 10 || down < 10 {
 		t.Fatalf("not usable at once: up=%d down=%d", up, down)
 	}
-	if n := len(m.open); n != 3 {
-		t.Fatalf("%d connected after 2 s, want the two in use and one more", n)
-	}
 	m.run(30 * time.Second)
-	if n := len(m.open); n != poolSize {
-		t.Fatalf("%d connected after half a minute, want %d", n, poolSize)
+	if n := len(m.open); n != 2+spareCount {
+		t.Fatalf("%d connected after half a minute, want %d", n, 2+spareCount)
 	}
 }
 
