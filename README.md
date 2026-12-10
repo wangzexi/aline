@@ -29,14 +29,25 @@ sudo aline remove
 
 ### 节点
 
-`nodes.txt` 里一行一个代理节点链接（`anytls://` 或 `vless://`），`#` 开头是注释。`#名字` 部分会显示在状态里。
+节点用来当额外的路。写在一个文本文件里，一行一个，`#` 开头是注释。每行是下面两种之一：
+
+**分享链接**，支持 `vless` `vmess` `trojan` `ss` `anytls` `hysteria2`（或 `hy2`）`tuic` `socks5`：
 
 ```
 anytls://密码@hk.example.com:443#香港
 vless://uuid@sg.example.com:443?security=reality&sni=...&pbk=...&sid=...#新加坡
+ss://base64(加密方式:密码)@jp.example.com:8388#日本
 ```
 
-改完文件几秒后自动生效，写错了就继续用原来的。服务直接读这个文件，所以放在固定位置（比如 `/etc/aline/nodes.txt`）。不给 `--nodes` 就只走公网直连。
+**sing-box 的 outbound**（一行一个 JSON），链接表达不了的配置用它，`tag` 是名字：
+
+```
+{"type":"trojan","tag":"美国","server":"us.example.com","server_port":443,"password":"...","tls":{"enabled":true}}
+```
+
+也可以直接给一个现成的 sing-box 配置文件，aline 只取里面的代理节点。
+
+节点得支持转发 UDP。改完文件几秒后自动生效，写错了就继续用原来的。服务直接读这个文件，所以放在固定位置（比如 `/etc/aline/nodes.txt`）。不给 `--nodes` 就只走公网直连。
 
 aline 不解析订阅。想跟着订阅更新，写个定时脚本生成这个文件即可。
 

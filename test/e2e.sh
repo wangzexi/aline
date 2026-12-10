@@ -31,11 +31,19 @@ ip -n alt-n addr add 10.201.0.11/24 dev nic0
 ip -n alt-n addr add 10.201.0.12/24 dev nic0
 
 UUID=11111111-2222-3333-4444-555555555555
-node() { echo "{\"type\":\"vless\",\"tag\":\"$1\",\"listen\":\"$2\",\"listen_port\":1001,\"users\":[{\"uuid\":\"$UUID\"}]}"; }
-echo "{\"log\":{\"level\":\"error\"},\"inbounds\":[$(node a 10.201.0.11),$(node b 10.201.0.12)]}" >"$D/nodes.json"
+cat >"$D/nodes.json" <<EOF
+{"log": {"level": "error"}, "inbounds": [
+  {"type": "vless", "tag": "a", "listen": "10.201.0.11", "listen_port": 1001, "users": [{"uuid": "$UUID"}]},
+  {"type": "shadowsocks", "tag": "b", "listen": "10.201.0.12", "listen_port": 1001, "method": "aes-128-gcm", "password": "test-password"}
+]}
+EOF
 ip netns exec alt-n "$SINGBOX" run -c "$D/nodes.json" >"$D/nodes.log" 2>&1 &
 PIDS="$PIDS $!"
-printf 'vless://%s@10.201.0.11:1001?security=none#HK%%201\nvless://%s@10.201.0.12:1001?security=none#SG%%202\n' $UUID $UUID >"$D/nodes.txt"
+# one node of each kind of line: a share link and a sing-box outbound
+cat >"$D/nodes.txt" <<EOF
+vless://$UUID@10.201.0.11:1001?security=none#HK%201
+{"type": "shadowsocks", "tag": "SG 2", "server": "10.201.0.12", "server_port": 1001, "method": "aes-128-gcm", "password": "test-password"}
+EOF
 
 s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface alts0 --no-service >"$D/server.out"
 CODE=$(grep -o 'aline1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
@@ -89,7 +97,7 @@ status_all() { c "$BIN" status --all --config "$D/c/config.json" | sed -n '/lost
 echo 'not a link' >>"$D/nodes.txt"
 sleep 8
 [ "$(paths)" = 3 ] || fail "a broken file must be ignored"
-sed -i '/SG%202\|not a link/d' "$D/nodes.txt"
+sed -i '/SG 2\|not a link/d' "$D/nodes.txt"
 sleep 20
 [ "$(paths)" = 2 ] || fail "removed node is still there"
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after reload"

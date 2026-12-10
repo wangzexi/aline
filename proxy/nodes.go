@@ -1,11 +1,12 @@
-// Package proxy turns node links into outbounds and dials UDP through them,
-// using sing-box as a library.
+// Package proxy turns a node list into sing-box outbounds and dials UDP through them.
 package proxy
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
-	"net/url"
-	"strconv"
+	"slices"
 	"strings"
 )
 
@@ -13,16 +14,34 @@ import (
 type Node struct {
 	Name     string
 	Host     string
-	outbound map[string]any
+	outbound map[string]any // a sing-box outbound, without its tag
 }
 
 // Key identifies everything about a node, to notice when a list really changed.
 func (n Node) Key() string { return fmt.Sprint(n.Name, n.outbound) }
 
-// ParseNodes reads one vless:// or anytls:// link per line; blank lines and lines
-// starting with # are ignored. It returns every good node, and an error naming the
-// first bad line (by number only: links contain passwords).
+// ParseNodes reads a node list in either of two shapes:
+//
+//   - one node per line: a share link (see parseLink) or a sing-box outbound as
+//     JSON. Blank lines and lines starting with # are ignored.
+//   - a sing-box config file, or its "outbounds" array, as one JSON document.
+//
+// It returns every good node, and an error naming the first bad one by position
+// only, because nodes contain passwords.
 func ParseNodes(data []byte) ([]Node, error) {
+	if outbounds, ok := document(data); ok {
+		var nodes []Node
+		for _, o := range outbounds {
+			// a config also lists things that are not proxy servers
+			if n, err := fromOutbound(o); err == nil {
+				nodes = append(nodes, n)
+			}
+		}
+		if len(nodes) == 0 {
+			return nil, errors.New("no proxy outbounds in this config")
+		}
+		return nodes, nil
+	}
 	var nodes []Node
 	var bad error
 	for i, line := range strings.Split(string(data), "\n") {
@@ -30,79 +49,60 @@ func ParseNodes(data []byte) ([]Node, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		if n, ok := parseLink(line); ok {
+		var n Node
+		var err error
+		if strings.HasPrefix(line, "{") {
+			var o map[string]any
+			if err = json.Unmarshal([]byte(strings.TrimSuffix(line, ",")), &o); err == nil {
+				n, err = fromOutbound(o)
+			}
+		} else {
+			n, err = parseLink(line)
+		}
+		if err == nil {
 			nodes = append(nodes, n)
 		} else if bad == nil {
-			bad = fmt.Errorf("line %d is not a vless:// or anytls:// link", i+1)
+			bad = fmt.Errorf("line %d is not a share link or a sing-box outbound", i+1)
 		}
 	}
 	return nodes, bad
 }
 
-func parseLink(line string) (Node, bool) {
-	u, err := url.Parse(line)
-	if err != nil || u.User == nil || u.Hostname() == "" {
-		return Node{}, false
+// document recognises a whole config or an array of outbounds.
+func document(data []byte) ([]map[string]any, bool) {
+	data = bytes.TrimSpace(data)
+	var list []map[string]any
+	if json.Unmarshal(data, &list) == nil {
+		return list, true
 	}
-	port, err := strconv.Atoi(u.Port())
-	if err != nil {
-		return Node{}, false
+	var config struct {
+		Outbounds []map[string]any `json:"outbounds"`
 	}
-	q := u.Query()
-	first := func(keys ...string) string {
-		for _, k := range keys {
-			if v := q.Get(k); v != "" {
-				return v
-			}
-		}
-		return ""
+	if json.Unmarshal(data, &config) == nil && config.Outbounds != nil {
+		return config.Outbounds, true
 	}
-	sni := first("sni", "peer")
-	if sni == "" {
-		sni = u.Hostname()
+	return nil, false
+}
+
+// fromOutbound takes a sing-box outbound as is; its tag becomes the name.
+func fromOutbound(o map[string]any) (Node, error) {
+	kind, _ := o["type"].(string)
+	server, _ := o["server"].(string)
+	if kind == "" || server == "" || slices.Contains([]string{"direct", "block", "dns", "selector", "urltest"}, kind) {
+		return Node{}, errors.New("not a proxy server")
 	}
-	tls := map[string]any{"enabled": true, "server_name": sni}
-	if first("insecure", "allowInsecure") == "1" {
-		tls["insecure"] = true
+	if o["detour"] != nil {
+		return Node{}, errors.New("chained outbounds are not supported")
 	}
-	if fp := q.Get("fp"); fp != "" {
-		tls["utls"] = map[string]any{"enabled": true, "fingerprint": fp}
-	}
-	o := map[string]any{"server": u.Hostname(), "server_port": port}
-	switch u.Scheme {
-	case "anytls":
-		o["type"], o["password"], o["tls"] = "anytls", u.User.Username(), tls
-	case "vless":
-		o["type"], o["uuid"], o["packet_encoding"] = "vless", u.User.Username(), "xudp"
-		if f := q.Get("flow"); f != "" {
-			o["flow"] = f
-		}
-		switch q.Get("security") {
-		case "reality":
-			tls["reality"] = map[string]any{"enabled": true, "public_key": q.Get("pbk"), "short_id": q.Get("sid")}
-			if tls["utls"] == nil {
-				tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
-			}
-			o["tls"] = tls
-		case "tls":
-			o["tls"] = tls
-		}
-		switch q.Get("type") {
-		case "ws":
-			t := map[string]any{"type": "ws", "path": q.Get("path")}
-			if h := q.Get("host"); h != "" {
-				t["headers"] = map[string]any{"Host": h}
-			}
-			o["transport"] = t
-		case "grpc":
-			o["transport"] = map[string]any{"type": "grpc", "service_name": q.Get("serviceName")}
-		}
-	default:
-		return Node{}, false
-	}
-	name := u.Fragment
+	name, _ := o["tag"].(string)
 	if name == "" {
-		name = u.Host
+		name = kind + " " + server
 	}
-	return Node{Name: name, Host: u.Hostname(), outbound: o}, true
+	clean := map[string]any{}
+	for k, v := range o {
+		if k != "tag" {
+			clean[k] = v
+		}
+	}
+	return Node{Name: name, Host: server, outbound: clean}, nil
 }
