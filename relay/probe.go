@@ -8,9 +8,10 @@ import (
 // Probing: how the client keeps an eye on the paths that carry no data.
 
 const (
-	startup    = 10 * time.Second // probe everything often, to get to know the paths
-	round      = 30 * time.Second // afterwards: the spares, and one other in turn
+	startup    = 10 * time.Second // probe a new path often, to get to know it
+	round      = 30 * time.Second // afterwards: the spares, and a few others in turn
 	spareCount = 3
+	othersPer  = 20 // one other per round for every this many paths, so all get a turn
 )
 
 // probe measures the paths that no data is measuring.
@@ -21,10 +22,12 @@ func (c *Client) probe(now time.Time) {
 			c.sendNote(p, true, now)
 		}
 	}
-	if now.Sub(c.start) < startup {
-		for _, p := range c.paths {
+	for _, p := range c.paths {
+		if now.Sub(p.born) < startup {
 			send(p)
 		}
+	}
+	if now.Sub(c.start) < startup {
 		return
 	}
 	// a path in use has gone quiet: ask it directly, and see who else is there
@@ -51,11 +54,15 @@ func (c *Client) probe(now time.Time) {
 	for _, p := range spares {
 		send(p)
 	}
+	others := 1 + len(c.paths)/othersPer
 	for range c.paths {
+		if others == 0 {
+			break
+		}
 		c.turn = (c.turn + 1) % len(c.paths)
 		if p := c.paths[c.turn]; !c.isActive(p) && !slices.Contains(spares, p) {
 			send(p)
-			break
+			others--
 		}
 	}
 }
@@ -67,7 +74,7 @@ func (c *Client) spares() []*Path {
 	for len(spares) < spareCount {
 		var best *Path
 		for _, p := range c.paths {
-			if c.isActive(p) || slices.Contains(spares, p) || p.meter.failed {
+			if c.isActive(p) || p.retired || slices.Contains(spares, p) || p.meter.failed {
 				continue
 			}
 			if best == nil || better(p, p.score(), best, best.score(), entries) {

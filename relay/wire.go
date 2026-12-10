@@ -31,7 +31,7 @@ const (
 	typeDataNote = 1
 	typeNote     = 2
 
-	maxPaths = 128
+	maxPaths = 256
 	smallMax = 600 // datagrams up to this size are sent twice
 )
 
@@ -110,7 +110,7 @@ func (c codec) pack(path byte, seq uint16, n *note, data []byte) []byte {
 
 // unpack splits a packet. A note with a bad signature spoils the whole packet.
 func (c codec) unpack(d []byte) (h header, n *note, data []byte, ok bool) {
-	if len(d) < headerLen || d[0] > typeNote || d[1] >= maxPaths {
+	if len(d) < headerLen || d[0] > typeNote {
 		return h, nil, nil, false
 	}
 	h = header{d[0], d[1], binary.BigEndian.Uint16(d[2:])}

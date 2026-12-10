@@ -11,11 +11,20 @@ type Path struct {
 	Entry string // paths sharing an entry address tend to fail together
 	Send  func([]byte)
 	Ready func() bool // nil = always; nothing is probed until a path has connected
+	Close func()      // nil = nothing to do; called when the path is dropped
 
 	id        byte
+	born      time.Time
+	retired   bool // taken away; goes as soon as it is not needed
 	meter     meter
 	noted     time.Time // when we last sent it a note
 	nextProbe time.Time
+}
+
+func (p *Path) close() {
+	if p.Close != nil {
+		p.Close()
+	}
 }
 
 const (

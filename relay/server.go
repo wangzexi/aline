@@ -50,7 +50,7 @@ func (s *Server) FromPeer(d []byte, from netip.AddrPort, now time.Time) {
 		// a restarted client may count from lower than before: accept big jumps back
 		if !s.heard || n.epoch > s.epoch || s.epoch-n.epoch > 3600 {
 			s.heard, s.epoch = true, n.epoch
-			s.active = [2]byte{n.primary % maxPaths, n.secondary % maxPaths}
+			s.active = [2]byte{n.primary, n.secondary}
 		}
 	}
 	if p != nil {

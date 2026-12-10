@@ -12,7 +12,6 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
-	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -129,37 +128,22 @@ func connect(ctx context.Context, c Config, nodes []proxy.Node, data []byte) err
 		return err
 	}
 	defer removeInterface(c)
-	var dialer *proxy.Dialer
-	if len(nodes) > 0 {
-		if dialer, err = proxy.NewDialer(ctx, nodes); err != nil {
-			return err
-		}
-		defer dialer.Close()
-	}
 
-	// one path straight to the server, and one through each node
-	var links []*link
-	var paths []*relay.Path
-	add := func(name, entry string, dial dialFunc) {
-		l := newLink(dial)
-		links = append(links, l)
-		paths = append(paths, &relay.Path{Name: name, Entry: entry, Send: l.send, Ready: l.connected.Load})
-	}
-	add("direct", "direct", func(ctx context.Context) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "udp4", c.Server)
+	var mu sync.Mutex // guards the client; the paths report to it as soon as they start
+	var client *relay.Client
+	mu.Lock()
+	set := newPathSet(ctx, c.Server, func(p *relay.Path, d []byte) {
+		locked(&mu, func() { client.FromPath(p, d, time.Now()) })
 	})
-	for i, n := range nodes {
-		add(n.Name, entryAddress(n.Host), func(ctx context.Context) (net.Conn, error) {
-			return dialer.DialUDP(ctx, i, c.Server)
-		})
+	paths, err := set.update(nodes)
+	if err == nil {
+		_, _, relayKey := c.keys()
+		client, err = relay.NewClient(relayKey, paths, time.Now())
 	}
-
-	_, _, relayKey := c.keys()
-	client, err := relay.NewClient(relayKey, paths, time.Now())
 	if err != nil {
+		mu.Unlock()
 		return err
 	}
-	var mu sync.Mutex
 	var wgAddr netip.AddrPort // learned from WireGuard's first packet
 	client.Deliver = func(d []byte) {
 		if wgAddr.IsValid() {
@@ -168,11 +152,7 @@ func connect(ctx context.Context, c Config, nodes []proxy.Node, data []byte) err
 	}
 	client.OnLimit = func(bits float64) { shape(c.Interface, bits) }
 	client.Logf = log.Printf
-	for i, l := range links {
-		go l.run(ctx, func(d []byte) {
-			locked(&mu, func() { client.FromPath(paths[i], d, time.Now()) })
-		})
-	}
+	mu.Unlock()
 	go read(local, func(d []byte, from netip.AddrPort) {
 		locked(&mu, func() {
 			wgAddr = from
@@ -180,7 +160,16 @@ func connect(ctx context.Context, c Config, nodes []proxy.Node, data []byte) err
 		})
 	})
 	go func() {
-		if watchConfig(ctx, data, c, nodes) {
+		restart := watchConfig(ctx, data, c, nodes, func(nodes []proxy.Node) error {
+			paths, err := set.update(nodes) // outside the lock: it may take a while
+			if err != nil {
+				return err
+			}
+			locked(&mu, func() { client.SetPaths(paths, time.Now()) })
+			log.Printf("now %d nodes", len(nodes))
+			return nil
+		})
+		if restart {
 			reconnect()
 		}
 	}()
@@ -198,13 +187,4 @@ func connect(ctx context.Context, c Config, nodes []proxy.Node, data []byte) err
 		})
 	})
 	return nil
-}
-
-// entryAddress is what paths through the same front door have in common.
-func entryAddress(host string) string {
-	if ips, err := net.LookupHost(host); err == nil {
-		slices.Sort(ips)
-		return ips[0]
-	}
-	return host
 }

@@ -13,6 +13,7 @@ type Client struct {
 
 	codec    codec
 	paths    []*Path
+	nextID   byte
 	active   [2]*Path // primary and secondary; the same twice if there is only one path
 	epoch    uint32
 	announce bool // the choice changed and the server has not been told
@@ -25,22 +26,22 @@ type Client struct {
 	swaps                                       []string
 }
 
-// NewClient needs at least one path and keeps at most 128.
+// NewClient needs at least one path and keeps at most 256.
 func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 	if len(paths) == 0 {
 		return nil, errors.New("no paths")
 	}
-	paths = paths[:min(len(paths), maxPaths)]
-	for i, p := range paths {
-		p.id = byte(i)
-	}
-	return &Client{
+	c := &Client{
 		Deliver: func([]byte) {}, OnLimit: func(float64) {}, Logf: func(string, ...any) {},
-		codec: codec{key}, paths: paths,
-		active: [2]*Path{paths[0], paths[min(1, len(paths)-1)]},
-		epoch:  uint32(now.Unix()), announce: true,
+		codec: codec{key},
+		epoch: uint32(now.Unix()), announce: true,
 		start: now, nextRebalance: now.Add(startup + 2*time.Second),
-	}, nil
+	}
+	for _, p := range paths {
+		c.add(p, now)
+	}
+	c.active = [2]*Path{c.paths[0], c.paths[min(1, len(c.paths)-1)]}
+	return c, nil
 }
 
 func (c *Client) newNote() *note {
@@ -100,6 +101,7 @@ func (c *Client) Tick(now time.Time) {
 	}
 	c.order(now)
 	c.replaceDead(now)
+	c.retire(now)
 	if !now.Before(c.nextRebalance) {
 		c.nextRebalance = now.Add(5 * time.Second)
 		c.rebalance(now)

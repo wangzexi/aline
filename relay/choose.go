@@ -48,11 +48,18 @@ func (c *Client) swap(i int, with *Path, why string, now time.Time) {
 func (c *Client) bestSpare(keep *Path, qualifies func(*Path) bool) (best *Path) {
 	used := map[string]bool{keep.Entry: true}
 	for _, p := range c.paths {
-		if !c.isActive(p) && qualifies(p) && (best == nil || better(p, p.score(), best, best.score(), used)) {
+		if !c.isActive(p) && !p.retired && qualifies(p) && (best == nil || better(p, p.score(), best, best.score(), used)) {
 			best = p
 		}
 	}
 	return best
+}
+
+// usable reports whether a path has proven itself and been heard from lately.
+func (c *Client) usable(now time.Time) func(*Path) bool {
+	return func(p *Path) bool {
+		return !p.retired && len(p.meter.samples) >= proven && !p.meter.failed && now.Sub(p.meter.heard) < fresh
+	}
 }
 
 // replaceDead swaps out an active path that stopped answering.
@@ -76,9 +83,7 @@ func (c *Client) replaceDead(now time.Time) {
 
 // rebalance replaces the weaker path only when another stays clearly better.
 func (c *Client) rebalance(now time.Time) {
-	usable := func(p *Path) bool {
-		return len(p.meter.samples) >= proven && !p.meter.failed && now.Sub(p.meter.heard) < fresh
-	}
+	usable := c.usable(now)
 	if c.lastSwap.IsZero() && now.Sub(c.start) < 2*startup {
 		c.pickInitial(usable, now)
 		return

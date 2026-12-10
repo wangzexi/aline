@@ -115,11 +115,23 @@ sleep 8
 [ "$(loss -c 40 -i 0.05)" = 0 ] || fail "a broken file must not stop the tunnel"
 grep -q 'carrying on as before' "$D/client.log" || fail "the mistake was not logged"
 status 2>&1 | grep -q 'has a mistake' || fail "status must point out the mistake"
-clientconfig one >"$D/c.json"
-sleep 20
-[ "$(paths)" = 2 ] || fail "removed node is still there"
-[ "$(loss -c 40 -i 0.05)" = 0 ] || fail "tunnel broken after reload"
-echo "ok"
+# nodes come and go while pinging: nothing may be lost, and the interface stays
+ifindex() { c cat /sys/class/net/altc0/ifindex; }
+IFACE=$(ifindex)
+change() { # $1: one or both nodes, $2: paths expected afterwards
+	c ping -q -c 300 -i 0.05 10.99.97.1 >"$D/ping.txt" &
+	PING=$!
+	clientconfig "$1" >"$D/c.json"
+	wait $PING || true
+	L=$(grep -o '[0-9.]*% packet loss' "$D/ping.txt")
+	echo "$1 node(s): $L"
+	[ "$L" = "0% packet loss" ] || fail "packets lost while the nodes changed"
+	[ "$(paths)" = "$2" ] || fail "expected $2 paths"
+}
+change one 2
+change both 3
+change one 2
+[ "$(ifindex)" = "$IFACE" ] || fail "the interface was torn down"
 
 echo "== 8. finds the bandwidth by itself (10 Mbit bottleneck each way)"
 for n in c s; do ip netns exec alt-$n tc qdisc add dev nic0 root tbf rate 10mbit burst 32kb latency 500ms; done

@@ -11,6 +11,7 @@ import (
 // sim is a virtual network on a virtual clock: n paths with their own delay and loss.
 type sim struct {
 	now     time.Time
+	closed  []string // paths the client has let go of
 	c       *Client
 	s       *Server
 	paths   []*Path
@@ -30,20 +31,12 @@ type event struct {
 }
 
 func newSim(t *testing.T, delays ...time.Duration) *sim {
-	m := &sim{now: time.Unix(1_800_000_000, 0), delay: delays, loss: make([]float64, len(delays)),
-		rng: rand.New(rand.NewSource(1))}
+	m := &sim{now: time.Unix(1_800_000_000, 0), rng: rand.New(rand.NewSource(1))}
 	key := []byte("test key")
 	m.s = NewServer(key)
-	for i := range delays {
-		p := &Path{Name: string(rune('A' + i)), Entry: string(rune('A' + i))}
-		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}), 1000)
-		p.Send = func(d []byte) {
-			if d[0] != typeNote {
-				m.copies++
-			}
-			m.carry(i, func() { m.s.FromPeer(d, addr, m.now) })
-		}
-		m.paths = append(m.paths, p)
+	m.delay, m.loss = nil, nil
+	for _, d := range delays {
+		m.paths = append(m.paths, m.newPath(d))
 	}
 	m.s.SendPeer = func(d []byte, to netip.AddrPort) {
 		i := int(to.Addr().As4()[3]) - 1
@@ -57,6 +50,22 @@ func newSim(t *testing.T, delays ...time.Duration) *sim {
 	c.Deliver = func([]byte) { m.atCli++ }
 	m.c = c
 	return m
+}
+
+// newPath adds a way through the network; the client does not know it yet.
+func (m *sim) newPath(delay time.Duration) *Path {
+	i := len(m.delay)
+	m.delay, m.loss = append(m.delay, delay), append(m.loss, 0)
+	name := string(rune('A' + i))
+	addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}), 1000)
+	p := &Path{Name: name, Entry: name, Close: func() { m.closed = append(m.closed, name) }}
+	p.Send = func(d []byte) {
+		if d[0] != typeNote {
+			m.copies++
+		}
+		m.carry(i, func() { m.s.FromPeer(d, addr, m.now) })
+	}
+	return p
 }
 
 func (m *sim) carry(i int, do func()) {
@@ -273,6 +282,79 @@ func TestRestartedClientIsFollowed(t *testing.T) {
 		if _, bad := p.quality(); bad > 0.01 {
 			t.Fatalf("%s shows %.0f%% bad after a restart", p.Name, bad*100)
 		}
+	}
+}
+
+// every datagram must arrive while the set of paths is being changed
+func (m *sim) changePaths(t *testing.T, next []*Path) {
+	t.Helper()
+	m.c.SetPaths(next, m.now)
+	srv, cli, n := m.atSrv, m.atCli, 0
+	for range 300 {
+		m.c.FromLocal(make([]byte, 100), m.now)
+		m.s.FromLocal(make([]byte, 100), m.now)
+		m.run(50 * msec)
+		n++
+	}
+	m.run(time.Second)
+	// two copies of each go out, and WireGuard would drop the second
+	if up, down := m.atSrv-srv, m.atCli-cli; up < n || down < n {
+		t.Fatalf("lost datagrams while changing paths: up=%d down=%d of %d", up, down, n)
+	}
+}
+
+func TestRemovingAPathInUseLosesNothing(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec, 90*msec, 100*msec)
+	m.run(40 * time.Second)
+	gone := m.c.active[0]
+	var next []*Path
+	for _, p := range m.paths {
+		if p != gone {
+			next = append(next, p)
+		}
+	}
+	m.changePaths(t, next)
+	if m.c.isActive(gone) || !slices.Equal(m.closed, []string{gone.Name}) {
+		t.Fatalf("removed path %s: still active=%v, closed=%v", gone.Name, m.c.isActive(gone), m.closed)
+	}
+}
+
+func TestReplacingEveryPathLosesNothing(t *testing.T) {
+	m := newSim(t, 60*msec, 70*msec)
+	m.run(40 * time.Second)
+	next := []*Path{m.newPath(80 * msec), m.newPath(90 * msec), m.newPath(50 * msec)}
+	m.paths = append(m.paths, next...)
+	m.changePaths(t, next)
+	if got := m.using(); slices.Contains(got, "A") || slices.Contains(got, "B") {
+		t.Fatalf("still on old paths: %v", got)
+	}
+	slices.Sort(m.closed)
+	if !slices.Equal(m.closed, []string{"A", "B"}) {
+		t.Fatalf("closed = %v", m.closed)
+	}
+}
+
+// a better node that appears later gets measured and taken up
+func TestAddedPathIsTakenUp(t *testing.T) {
+	m := newSim(t, 150*msec, 160*msec)
+	m.run(40 * time.Second)
+	fast := m.newPath(40 * msec)
+	m.paths = append(m.paths, fast)
+	m.c.SetPaths(m.paths, m.now)
+	m.traffic(3 * time.Minute)
+	if !m.c.isActive(fast) {
+		t.Fatalf("not using the new, much faster path: %v", m.using())
+	}
+}
+
+func TestOnePathGainsASecond(t *testing.T) {
+	m := newSim(t, 60*msec)
+	m.run(30 * time.Second)
+	m.paths = append(m.paths, m.newPath(70*msec))
+	m.c.SetPaths(m.paths, m.now)
+	m.run(5 * time.Second)
+	if got := m.using(); !slices.Equal(got, []string{"A", "B"}) {
+		t.Fatalf("using %v", got)
 	}
 }
 

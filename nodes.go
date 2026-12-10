@@ -38,10 +38,11 @@ func same(a, b []proxy.Node) bool {
 	return keys(a) == keys(b)
 }
 
-// watchConfig returns true once the file says something different and usable,
-// or false when ctx ends. A file that is missing or has a mistake in it is left
-// alone: what is running keeps running.
-func watchConfig(ctx context.Context, seen []byte, current Config, currentNodes []proxy.Node) bool {
+// watchConfig follows the file until ctx ends, handing new lists of nodes to
+// setNodes. It returns true if something else changed, which takes a restart.
+// A file that is missing or has a mistake in it is left alone: what is running
+// keeps running.
+func watchConfig(ctx context.Context, seen []byte, current Config, currentNodes []proxy.Node, setNodes func([]proxy.Node) error) bool {
 	for {
 		select {
 		case <-ctx.Done():
@@ -56,10 +57,16 @@ func watchConfig(ctx context.Context, seen []byte, current Config, currentNodes 
 		if err == nil {
 			err = checkNodes(ctx, nodes)
 		}
+		if err == nil && c != current {
+			return true
+		}
+		if err == nil && !same(nodes, currentNodes) {
+			if err = setNodes(nodes); err == nil {
+				currentNodes = nodes
+			}
+		}
 		if err != nil {
 			log.Printf("%s changed but has a problem, carrying on as before: %v", configPath, err)
-		} else if c != current || !same(nodes, currentNodes) {
-			return true
 		}
 	}
 }
