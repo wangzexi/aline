@@ -1,53 +1,68 @@
 # aqiao（阿桥）
 
-一座桥：用便宜的代理节点搭一条稳定的跨境 UDP 通道。
+两台 Linux 之间的一根虚拟网线，线路差的时候也稳。
+
+插上之后两头各多一个网口（`10.99.97.1` 和 `10.99.97.2`），互相能访问。它只做这一件事。
+
+## 用法
+
+在国外那台机器上：
 
 ```
-应用 / Tailscale
-      ↓
-WireGuard (aqiao0)
-      ↓
-relay.py ── 同时探测约 20 条路（代理节点 + 公网直连），挑最好的两条
-      ↓
-国内端  ⇄  国外端
+sudo ./aqiao server
 ```
 
-## 做法
+它会打印一条带加入码的命令。在国内那台机器上运行它，并加上你的代理订阅：
 
-- 300 字节以内的小包永远两条路各发一份，先到的算数（WireGuard 的重放窗口负责去重）。
-- 大包平时只走主路；主路一丢包就改成双发，连续 60 秒干净后恢复单发。
-- 某条路没回应时自动换线；同一入口地址的节点不会配成一对。
-- 国内端用 cake 限速，单发 3.5 Mbit、双发 2 Mbit（按 6 Mbit 上行设的）。
+```
+sudo ./aqiao join <加入码> --sub <订阅链接>
+```
 
-## 实测（2026-12-10 晚高峰，国内云主机 ⇄ 新加坡）
+看状态、卸载：
 
-| | aqiao | 直接走 Tailscale |
+```
+sudo aqiao status
+sudo aqiao remove
+```
+
+装好后开机自启。订阅每天自动更新。
+
+### 常用选项
+
+| 选项 | 用在 | 作用 |
 |---|---|---|
-| 丢包 | 0% | 15.6% |
-| 延迟 p99 | 约 67 ms | 1468 ms |
+| `--share-port 41641` | server | 防火墙没开新端口时，借用一个已经放行的 UDP 端口（比如 Tailscale 的） |
+| `--public ip` | server | 手动指定公网地址（默认向 api.ipify.org 查询） |
+| `--rate 6` | 两端 | 本机上行带宽（Mbit/s）。设了之后跑满时延迟也不会飙 |
+| `--filter 正则` | join | 按名字挑节点，默认香港、新加坡、日本、台湾 |
 
-两列来自同一时段的对比测试。当时是全部双发模式；改为自动模式后 TCP 上行从 1.9 提到 3.33 Mbit/s，延迟和丢包不变。
+## 原理
 
-## 部署
+- 国内端同时探测很多条路（订阅里最多 64 个节点，加公网直连），挑最好的两条。
+- 300 字节以内的小包永远两条路各发一份，先到的算数（WireGuard 自带去重）。
+- 大包平时只走主路；主路一丢包就改成双发，连续 60 秒干净后恢复。
+- 某条路没回应就自动换掉。
 
-两台 Linux，需要 root、WireGuard、python3、cake；国内端另需 [sing-box](https://github.com/SagerNet/sing-box)。
+sing-box 和选路逻辑都编在同一个二进制里。系统需要自带 WireGuard 内核模块、`ip`；`--rate` 需要 `tc`，`--share-port` 需要 `iptables`。
 
-1. 两台都建 `/opt/aqiao`，放入 `relay.py` 和 `deploy/` 里的脚本。
-2. 按 `deploy/config.example.env` 写 `config.env`。
-3. 生成 WireGuard 密钥 `wg.key`（各一把）和共享的 `relay.key`（32 字节随机串，两端相同）。
-4. 国内端生成节点列表：`AQIAO_SERVER=ip:port python3 nodes/mknodes.py 订阅文件 /opt/aqiao`
-5. 先在国外端运行 `./up-server.sh`，再在国内端运行 `./up-client.sh`。
-6. `./status.sh` 查看当前线路。
+和 Tailscale 一起用：两台机器都装了 Tailscale 的话，它会自己发现这根网线并走它，不通时退回公网。
 
-Tailscale 会自己发现并使用 `10.99.98.x`，隧道不通时自动退回公网。
+## 编译和测试
 
-## 还没做
+```
+make            # 生成 dist/aqiao-linux-amd64 和 arm64
+make test
+sudo test/e2e.sh dist/aqiao-linux-amd64 /path/to/sing-box
+```
 
-- 开机自启
-- 节点列表自动更新（`mknodes.py` 里的节点名单是写死的）
-- 直连单独开一个端口，不再借用现有端口
-- 两个以上节点
+`e2e.sh` 在临时网络空间里模拟客户端、服务器和两个节点，验证断线切换和清理。
 
-## 状态
+## 实测（2026-12-10 深夜，国内云主机 ⇄ 新加坡，真实节点）
 
-仓库版本由实际运行的版本整理而来（地址、密钥改为配置项，改名 aqiao），整理后还没有在真机上部署过。
+30 秒 300 个包零丢包，平均延迟 81 ms，进程占内存约 25 MB。还没做过晚高峰的长时间测试。
+
+`python/` 是最早的 Python 原型，留作参照。
+
+## 协议
+
+GPL-3.0-or-later（因为链接了 sing-box）。

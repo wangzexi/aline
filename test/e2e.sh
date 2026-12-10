@@ -1,0 +1,100 @@
+#!/bin/sh
+# End-to-end test in throwaway network namespaces: a client, a server and a machine
+# running two proxy nodes, all on one virtual switch. Nothing on the host is touched.
+#   sudo test/e2e.sh <aqiao binary> <sing-box binary>
+set -eu
+BIN=$(realpath "$1") SINGBOX=$(realpath "$2")
+D=$(mktemp -d /tmp/aqiao-e2e.XXXXXX)
+PIDS=""
+cleanup() {
+	for p in $PIDS; do kill "$p" 2>/dev/null || true; done
+	sleep 1
+	for n in b s c n; do ip netns del aqt-$n 2>/dev/null || true; done
+	rm -rf "$D"
+}
+trap cleanup EXIT INT TERM
+c() { ip netns exec aqt-c "$@"; }
+s() { ip netns exec aqt-s "$@"; }
+fail() { echo "FAIL: $*"; echo "--- client log"; tail -20 "$D/client.log"; echo "--- server log"; tail -5 "$D/server.log"; exit 1; }
+
+for n in b s c n; do ip netns add aqt-$n; ip -n aqt-$n link set lo up; done
+ip -n aqt-b link add br0 type bridge
+ip -n aqt-b link set br0 up
+for n in s c n; do
+	ip link add nic0 netns aqt-$n type veth peer name to-$n netns aqt-b
+	ip -n aqt-b link set to-$n master br0 up
+	ip -n aqt-$n link set nic0 up
+done
+ip -n aqt-s addr add 10.201.0.1/24 dev nic0
+ip -n aqt-c addr add 10.201.0.2/24 dev nic0
+ip -n aqt-n addr add 10.201.0.11/24 dev nic0
+ip -n aqt-n addr add 10.201.0.12/24 dev nic0
+
+UUID=11111111-2222-3333-4444-555555555555
+node() { echo "{\"type\":\"vless\",\"tag\":\"$1\",\"listen\":\"$2\",\"listen_port\":1001,\"users\":[{\"uuid\":\"$UUID\"}]}"; }
+echo "{\"log\":{\"level\":\"error\"},\"inbounds\":[$(node a 10.201.0.11),$(node b 10.201.0.12)]}" >"$D/nodes.json"
+ip netns exec aqt-n "$SINGBOX" run -c "$D/nodes.json" >"$D/nodes.log" 2>&1 &
+PIDS="$PIDS $!"
+printf 'vless://%s@10.201.0.11:1001?security=none#HK%%201\nvless://%s@10.201.0.12:1001?security=none#SG%%202\n' $UUID $UUID >"$D/sub"
+
+s "$BIN" server --config "$D/s/config.json" --public 10.201.0.1 --interface aqts0 --no-service >"$D/server.out"
+CODE=$(grep -o 'aqiao1\.[A-Za-z0-9_-]*' "$D/server.out" | head -1)
+c "$BIN" join "$CODE" --config "$D/c/config.json" --sub "$D/sub" --interface aqtc0 --rate 20 --no-service
+# `exec` so that $! is aqiao itself
+ip netns exec aqt-s "$BIN" run --config "$D/s/config.json" >"$D/server.log" 2>&1 &
+SERVER=$!
+ip netns exec aqt-c "$BIN" run --config "$D/c/config.json" >"$D/client.log" 2>&1 &
+CLIENT=$!
+PIDS="$PIDS $SERVER $CLIENT"
+status() { c "$BIN" status --config "$D/c/config.json"; }
+loss() { c ping -q "$@" 10.99.97.1 | grep -o '[0-9.]*% packet loss' | cut -d% -f1; }
+
+sleep 15
+echo "== 1. connect"
+[ "$(loss -c 20 -i 0.1)" = 0 ] || fail "ping through the tunnel loses packets"
+status
+echo "== 2. full-size packets both ways"
+[ "$(loss -c 20 -i 0.1 -M do -s 1332)" = 0 ] || fail "large packets lost"
+echo "ok"
+echo "== 3. the server can reach the client"
+s ping -q -c 5 -i 0.2 10.99.97.2 | tail -2
+
+echo "== 4. direct path cut completely"
+s iptables -A INPUT -s 10.201.0.2 -p udp -j DROP
+L=$(loss -c 200 -i 0.05)
+echo "loss while cutting over: $L%"
+sleep 3
+[ "$(loss -c 40 -i 0.05)" = 0 ] || fail "did not recover from losing the direct path"
+status | head -2
+s iptables -F INPUT
+
+echo "== 5. one proxy node dies too"
+c iptables -A OUTPUT -d 10.201.0.11 -j DROP
+L=$(loss -c 200 -i 0.05)
+echo "loss while cutting over: $L%"
+sleep 5
+[ "$(loss -c 40 -i 0.05)" = 0 ] || fail "did not recover from losing a node"
+status | head -2
+c iptables -F OUTPUT
+
+echo "== 6. after 70 quiet seconds large packets go single"
+sleep 75
+status | sed -n 2p
+status | grep -q 'one path' || fail "still mirroring on a clean link"
+
+if command -v iperf3 >/dev/null; then
+	echo "== 7. throughput (shaped: 20 Mbit uplink)"
+	ip netns exec aqt-s iperf3 -s -1 -B 10.99.97.1 >/dev/null 2>&1 &
+	PIDS="$PIDS $!"
+	sleep 1
+	c iperf3 -c 10.99.97.1 -t 5 | grep -E 'sender|receiver'
+fi
+
+echo "== 8. stopping cleans up"
+kill -TERM $CLIENT $SERVER
+sleep 2
+c ip link show aqtc0 >/dev/null 2>&1 && fail "client interface left behind"
+s ip link show aqts0 >/dev/null 2>&1 && fail "server interface left behind"
+echo "--- client log"
+cat "$D/client.log"
+echo "ALL PASSED"
