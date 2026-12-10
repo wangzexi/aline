@@ -19,6 +19,7 @@ type autoRate struct {
 	limit         float64 // 0: no limit found yet
 	bytes         int     // sent since the last step
 	last, lastCut time.Time
+	applied       float64 // what the tunnel interface is limited to
 }
 
 func (r *autoRate) sent(n int) { r.bytes += n }
@@ -52,21 +53,15 @@ func (r *autoRate) step(now time.Time, queue time.Duration, known bool) bool {
 	return true
 }
 
-// limiter turns a wire limit into one for the tunnel interface and reports changes.
-type limiter struct {
-	autoRate
-	applied float64
-}
-
-// apply calls set when the interface limit moved. Mirrored traffic goes out twice,
-// so the interface gets half.
-func (l *limiter) apply(mirror bool, set func(float64)) {
-	want := l.limit * 0.95
+// apply calls set when the limit for the tunnel interface has moved. Mirrored
+// traffic goes out twice, so the interface gets half.
+func (r *autoRate) apply(mirror bool, set func(float64)) {
+	want := r.limit * 0.95
 	if mirror {
-		want = l.limit * 0.5
+		want = r.limit * 0.5
 	}
-	if want > l.applied*1.02 || want < l.applied*0.98 {
-		l.applied = want
+	if want > r.applied*1.02 || want < r.applied*0.98 {
+		r.applied = want
 		set(want)
 	}
 }

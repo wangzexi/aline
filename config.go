@@ -1,7 +1,6 @@
 package main
 
 import (
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,30 +11,68 @@ import (
 	"strings"
 )
 
-const (
-	defaultConfig = "/etc/aline/config.json"
-	// the two ends of the cable
-	serverIP = "10.99.97.1"
-	clientIP = "10.99.97.2"
-)
+const defaultConfig = "/etc/aline/config.json"
 
 // Config is everything `aline run` needs. It holds private keys.
 type Config struct {
 	Role      string `json:"role"` // "server" or "client"
 	Interface string `json:"interface"`
-	Address   string `json:"address"` // this end
-	Peer      string `json:"peer"`    // the other end
-	Key       string `json:"key"`     // WireGuard private key
+	Key       string `json:"key"` // WireGuard private key
 	PeerKey   string `json:"peer_key"`
 	RelayKey  string `json:"relay_key"`
 
 	// server
 	Listen int    `json:"listen,omitempty"`
-	Code   string `json:"code,omitempty"`
+	Code   string `json:"code,omitempty"` // for the client to join with
 
 	// client
 	Server string `json:"server,omitempty"` // public ip:port
 	Nodes  string `json:"nodes,omitempty"`  // file with one proxy link per line
+}
+
+// The two ends of the cable.
+const (
+	serverIP = "10.99.97.1"
+	clientIP = "10.99.97.2"
+)
+
+func (c Config) isServer() bool { return c.Role == "server" }
+
+// address is this end of the cable, peer the other.
+func (c Config) address() string {
+	if c.isServer() {
+		return serverIP
+	}
+	return clientIP
+}
+
+func (c Config) peer() string {
+	if c.isServer() {
+		return clientIP
+	}
+	return serverIP
+}
+
+func (c Config) statusPath() string { return "/run/" + c.Interface + ".json" }
+
+func loadConfig(path string) (Config, error) {
+	var c Config
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return c, err
+	}
+	return c, json.Unmarshal(b, &c)
+}
+
+func (c Config) save(path string) error {
+	b, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(path, append(b, '\n'), 0o600)
 }
 
 // joinCode is what the server hands to the client.
@@ -71,33 +108,3 @@ func parseCode(s string) (joinCode, error) {
 	}
 	return j, nil
 }
-
-func randomKey() string {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return base64.StdEncoding.EncodeToString(b)
-}
-
-func loadConfig(path string) (Config, error) {
-	var c Config
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return c, err
-	}
-	return c, json.Unmarshal(b, &c)
-}
-
-func (c Config) save(path string) error {
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(b, '\n'), 0o600)
-}
-
-func (c Config) statusPath() string { return "/run/" + c.Interface + ".json" }

@@ -73,8 +73,6 @@ sudo test/e2e.sh dist/aline-linux-amd64 /path/to/sing-box
 
 改名和换节点文件之前的版本：30 秒 300 个包零丢包，平均延迟 81 ms，进程占内存约 25 MB。还没做过晚高峰的长时间测试。
 
-`python/` 是最早的 Python 原型，留作参照。
-
 ## 协议
 
 GPL-3.0-or-later（因为链接了 sing-box）。

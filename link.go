@@ -1,90 +1,92 @@
 package main
 
 import (
-	"fmt"
-	"log"
+	"context"
 	"net"
-	"os/exec"
-	"strconv"
-	"strings"
-	"sync"
-
-	"golang.zx2c4.com/wireguard/wgctrl"
-	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+	"sync/atomic"
+	"time"
 )
 
-// mtu leaves room for a full Tailscale packet (1340 bytes) inside the tunnel.
-const mtu = 1360
+type dialFunc func(context.Context) (net.Conn, error)
 
-func command(name string, args ...string) error {
-	out, err := exec.Command(name, args...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%s %s: %v: %s", name, strings.Join(args, " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
+// link keeps the connection behind one path open.
+type link struct {
+	dial      dialFunc
+	out       chan []byte
+	connected atomic.Bool // has been, at least once
 }
 
-// setupInterface creates the WireGuard interface and returns its listen port.
-// For the client, endpoint is the local relay that WireGuard talks to.
-func setupInterface(c Config, endpoint *net.UDPAddr) (int, error) {
-	_ = exec.Command("ip", "link", "del", c.Interface).Run() // left over from a crash
-	if err := command("ip", "link", "add", c.Interface, "type", "wireguard"); err != nil {
-		return 0, err
+func newLink(dial dialFunc) *link { return &link{dial: dial, out: make(chan []byte, 256)} }
+
+// send never blocks: a stuck path must not hold up the others.
+func (l *link) send(d []byte) {
+	select {
+	case l.out <- d:
+	default:
 	}
-	key, err := wgtypes.ParseKey(c.Key)
-	if err != nil {
-		return 0, fmt.Errorf("private key: %w", err)
-	}
-	peerKey, err := wgtypes.ParseKey(c.PeerKey)
-	if err != nil {
-		return 0, fmt.Errorf("peer key: %w", err)
-	}
-	_, allowed, err := net.ParseCIDR(c.Peer + "/32")
-	if err != nil {
-		return 0, err
-	}
-	peer := wgtypes.PeerConfig{PublicKey: peerKey, AllowedIPs: []net.IPNet{*allowed}}
-	if endpoint != nil {
-		keepalive := keepaliveInterval
-		peer.Endpoint, peer.PersistentKeepaliveInterval = endpoint, &keepalive
-	}
-	wg, err := wgctrl.New()
-	if err != nil {
-		return 0, err
-	}
-	defer wg.Close()
-	if err := wg.ConfigureDevice(c.Interface, wgtypes.Config{PrivateKey: &key, Peers: []wgtypes.PeerConfig{peer}}); err != nil {
-		return 0, fmt.Errorf("configuring WireGuard: %w", err)
-	}
-	for _, args := range [][]string{
-		{"addr", "add", c.Address + "/30", "dev", c.Interface},
-		{"link", "set", c.Interface, "mtu", strconv.Itoa(mtu), "up"},
-	} {
-		if err := command("ip", args...); err != nil {
-			return 0, err
+}
+
+// run dials, and redials whenever the connection breaks, until ctx ends.
+func (l *link) run(ctx context.Context, receive func([]byte)) {
+	for ctx.Err() == nil {
+		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		conn, err := l.dial(dctx)
+		cancel()
+		wait := time.Second
+		if err != nil {
+			wait = 5 * time.Second
+		} else {
+			l.pump(ctx, conn, receive)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(wait):
 		}
 	}
-	dev, err := wg.Device(c.Interface)
-	if err != nil {
-		return 0, err
-	}
-	return dev.ListenPort, nil
 }
 
-// shape limits what we send so the queue builds here, where small flows can jump
-// it, and not at the provider's bandwidth cap. 0 means no limit.
-func shape(iface string, bits float64) {
-	args := []string{"qdisc", "replace", "dev", iface, "root", "cake", "unlimited"}
-	if bits > 0 {
-		args = append(args[:6], "bandwidth", strconv.Itoa(int(bits/1000))+"kbit")
+// pump moves packets over conn until it breaks or goes silent.
+func (l *link) pump(ctx context.Context, conn net.Conn, receive func([]byte)) {
+	defer conn.Close()
+	for len(l.out) > 0 { // anything queued while dialing is stale
+		<-l.out
 	}
-	if err := command("tc", args...); err != nil {
-		shapeWarning.Do(func() { log.Printf("shaping unavailable, latency may rise under load: %v", err) })
+	heard := make(chan struct{}, 1)
+	broken := make(chan struct{})
+	go func() {
+		defer close(broken)
+		buf := make([]byte, 65535)
+		for {
+			n, err := conn.Read(buf)
+			if err != nil {
+				return
+			}
+			select {
+			case heard <- struct{}{}:
+			default:
+			}
+			receive(buf[:n])
+		}
+	}()
+	l.connected.Store(true)
+	const patience = 20 * time.Second // probes are answered every few seconds
+	silence := time.NewTimer(patience)
+	defer silence.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-broken:
+			return
+		case <-silence.C:
+			return
+		case <-heard:
+			silence.Reset(patience)
+		case d := <-l.out:
+			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
+			if _, err := conn.Write(d); err != nil {
+				return
+			}
+		}
 	}
-}
-
-var shapeWarning sync.Once
-
-func removeInterface(c Config) {
-	_ = exec.Command("ip", "link", "del", c.Interface).Run()
 }

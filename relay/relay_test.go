@@ -20,7 +20,7 @@ type sim struct {
 	rng    *rand.Rand
 	atSrv  int // datagrams delivered to the server's WireGuard
 	atCli  int
-	copies map[int]int // data copies sent per path
+	copies int // data packets the client has put on paths
 }
 
 type event struct {
@@ -30,15 +30,15 @@ type event struct {
 
 func newSim(t *testing.T, delays ...time.Duration) *sim {
 	m := &sim{now: time.Unix(1_800_000_000, 0), delay: delays, loss: make([]float64, len(delays)),
-		rng: rand.New(rand.NewSource(1)), copies: map[int]int{}}
+		rng: rand.New(rand.NewSource(1))}
 	key := []byte("test key")
 	m.s = NewServer(key)
 	for i := range delays {
 		p := &Path{Name: string(rune('A' + i)), Entry: string(rune('A' + i))}
 		addr := netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}), 1000)
 		p.Send = func(d []byte) {
-			if len(d) > headerLen {
-				m.copies[i]++
+			if d[len(magic)] == kindData {
+				m.copies++
 			}
 			m.carry(i, func() { m.s.FromPeer(d, addr, m.now) })
 		}
@@ -86,7 +86,7 @@ func (m *sim) run(d time.Duration) {
 
 // send pushes n datagrams each way and returns how many copies left the client.
 func (m *sim) send(n, size int) (copies int, up, down int) {
-	before := m.c.upCopies
+	before := m.copies
 	srv, cli := m.atSrv, m.atCli
 	for range n {
 		m.c.FromLocal(make([]byte, size), m.now)
@@ -94,7 +94,7 @@ func (m *sim) send(n, size int) (copies int, up, down int) {
 		m.run(20 * time.Millisecond)
 	}
 	m.run(time.Second)
-	return int(m.c.upCopies - before), m.atSrv - srv, m.atCli - cli
+	return m.copies - before, m.atSrv - srv, m.atCli - cli
 }
 
 const msec = time.Millisecond
@@ -113,7 +113,7 @@ func TestPicksTwoFastestPaths(t *testing.T) {
 func TestCleanLinkSendsLargeOnceAndSmallTwice(t *testing.T) {
 	m := newSim(t, 60*msec, 70*msec, 90*msec)
 	m.run(2 * time.Minute)
-	if m.c.Mirroring() {
+	if m.c.mirror {
 		t.Fatal("still mirroring on a clean link")
 	}
 	if copies, up, _ := m.send(100, 1200); copies != 100 || up != 100 {
@@ -129,7 +129,7 @@ func TestLossOnPrimaryStartsMirroringThenRecovers(t *testing.T) {
 	m.run(2 * time.Minute)
 	m.loss[0] = 0.3
 	m.run(15 * time.Second)
-	if !m.c.Mirroring() {
+	if !m.c.mirror {
 		t.Fatal("not mirroring with 30% loss on the primary")
 	}
 	_, up, down := m.send(200, 1200)
@@ -138,7 +138,7 @@ func TestLossOnPrimaryStartsMirroringThenRecovers(t *testing.T) {
 	}
 	m.loss[0] = 0
 	m.run(5 * time.Minute)
-	if m.c.Mirroring() {
+	if m.c.mirror {
 		t.Fatal("mirroring did not stop after the link healed")
 	}
 }
@@ -146,7 +146,7 @@ func TestLossOnPrimaryStartsMirroringThenRecovers(t *testing.T) {
 func TestDeadPathIsReplacedQuickly(t *testing.T) {
 	m := newSim(t, 60*msec, 70*msec, 90*msec)
 	m.run(40 * time.Second)
-	dead := m.c.primary
+	dead := m.c.active[0]
 	m.loss[dead.id] = 1
 	m.run(5 * time.Second)
 	if m.c.isActive(dead) {
