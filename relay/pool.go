@@ -13,15 +13,15 @@ import (
 // always a place for trying something better. There are no other roles.
 
 const (
-	poolSize     = 3
-	margin       = 30               // a score must be this much better to take the lead,
-	switchEvery  = 30 * time.Second // and the lead changes no more often than this
-	trialTime    = 8 * time.Second  // to connect and answer
-	deadSilences = 2                // unanswered this often in a row: gone
-	retryAfter   = 30 * time.Second // before the same path is drawn again
-	idleProbe    = 30 * time.Second
-	startup      = 10 * time.Second // the first lead is probed often
-	fresh        = time.Minute      // a score older than this does not win the lead
+	poolSize      = 3
+	leadBy        = 0.2              // to take the lead a score must be this share better,
+	leadByAtLeast = 10               // and no less than this,
+	switchEvery   = 30 * time.Second // and the lead changes no more often than this
+	trialTime     = 8 * time.Second  // to connect and answer
+	deadSilences  = 2                // unanswered this often in a row: gone
+	retryAfter    = 30 * time.Second // before the same path is drawn again
+	idleProbe     = 30 * time.Second
+	fresh         = time.Minute // a score older than this does not win the lead
 )
 
 // open connects a path, forgetting what was measured the last time.
@@ -75,7 +75,7 @@ func (c *Client) choose(now time.Time) {
 		return
 	}
 	p := c.best(func(p *Path) bool { return p.ranked() && now.Sub(p.meter.heard) < fresh })
-	if p != nil && lead.score()-p.score() > margin {
+	if p != nil && lead.score()-p.score() > max(leadByAtLeast, leadBy*lead.score()) {
 		c.take(p, fmt.Sprintf("score %.0f -> %.0f", lead.score(), p.score()), now)
 	}
 }
@@ -193,9 +193,8 @@ func (c *Client) probe(now time.Time) {
 	}
 	pool := c.pool()
 	for _, p := range pool {
-		// not heard from yet, gone quiet, or just starting up
-		if !p.answered() || p.meter.silences > 0 || p.meter.silent(now) > quietAfter ||
-			(p == c.lead && now.Sub(p.since) < startup) {
+		// not heard from yet, or gone quiet
+		if !p.answered() || p.meter.silences > 0 || p.meter.silent(now) > quietAfter {
 			send(p)
 		}
 	}
