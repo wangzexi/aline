@@ -24,7 +24,7 @@ type Client struct {
 	rate     autoRate
 
 	nextRound, nextSearch time.Time
-	switched, evicted     time.Time // when the lead last changed, and the last path made way
+	switched              time.Time // when the lead last changed
 	rng                   *rand.Rand
 	bag                   []*Path // those still to be drawn this time round
 	swaps                 []string

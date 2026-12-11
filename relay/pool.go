@@ -8,14 +8,14 @@ import (
 
 // Of all the paths only three are connected, and each has one score. The best
 // carries everything; the second copy of the data goes to the other two in turn,
-// so that real traffic measures them. Now and then the worst makes way for one
-// drawn at random. There are no other roles.
+// so that real traffic measures them. As soon as all three have been measured
+// enough to compare, the worst makes way for one drawn at random, so there is
+// always a place for trying something better. There are no other roles.
 
 const (
 	poolSize     = 3
 	margin       = 30               // a score must be this much better to take the lead,
 	switchEvery  = 30 * time.Second // and the lead changes no more often than this
-	evictEvery   = time.Minute      // how often the worst makes way
 	trialTime    = 8 * time.Second  // to connect and answer
 	deadSilences = 2                // unanswered this often in a row: gone
 	retryAfter   = 30 * time.Second // before the same path is drawn again
@@ -118,10 +118,11 @@ func (c *Client) manage(now time.Time) {
 }
 
 // evict drops the worst of a full pool, once all of it has been measured enough
-// to compare, if there is another to try instead.
+// to compare, if there is another to try instead. Measuring the newcomer takes a
+// while, longer with little traffic, and that is what paces this.
 func (c *Client) evict(now time.Time) {
 	pool := c.pool()
-	if len(pool) < poolSize || now.Sub(c.evicted) < evictEvery {
+	if len(pool) < poolSize {
 		return
 	}
 	var worst *Path
@@ -134,7 +135,6 @@ func (c *Client) evict(now time.Time) {
 		}
 	}
 	if slices.ContainsFunc(c.paths, func(p *Path) bool { return c.free(p, now) }) {
-		c.evicted = now
 		c.shut(worst, now)
 	}
 }
