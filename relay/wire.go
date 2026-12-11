@@ -1,13 +1,14 @@
-// Package relay carries UDP datagrams (WireGuard) over the best two of many paths.
+// Package relay carries UDP datagrams (WireGuard) over the best of many paths.
 //
-// Small packets go over both paths, so losing one path or one packet costs them
-// nothing. Large ones go over the better path only; if it turns bad, another takes
-// its place. WireGuard drops the duplicate, so there is no dedup here.
+// Three are connected. The first carries everything; a second copy of what is
+// small, and of a few large ones, goes to the other two in turn. So losing one
+// path or one packet costs the small ones nothing. WireGuard drops the duplicate,
+// so there is no dedup here.
 //
-// Paths in use are measured by the data itself: every packet has a number, and
-// the receiver now and then says how far it got and how many arrived, riding on
-// data going the other way when there is any. Only paths not in use are probed.
-// The client picks the paths and tells the server which.
+// The data itself measures the paths: every packet has a number, and the receiver
+// now and then says how far it got and how many arrived, riding on data going the
+// other way when there is any. The client picks the paths and tells the server
+// which.
 package relay
 
 import (
@@ -33,6 +34,7 @@ const (
 
 	maxPaths = 256
 	smallMax = 600 // datagrams up to this size are sent twice
+	sampled  = 20  // and one in this many of the larger ones
 )
 
 type header struct {
@@ -44,7 +46,7 @@ const (
 	flagProbe   = 1 // answer at once
 	flagReceipt = 2 // the receipt fields mean something
 
-	noteFields = 17
+	noteFields = 18
 	macLen     = 8
 	noteLen    = noteFields + macLen
 )
@@ -52,10 +54,13 @@ const (
 type note struct {
 	flags byte
 
-	// from the client: the two paths to use, primary first. The epoch grows each
-	// time the choice changes.
-	primary, secondary byte
-	epoch              uint32
+	// From the client: the lead, then the two paths that take the second copy in
+	// turn (one of them twice if there is only one, the lead if there is none).
+	// The epoch grows each time that changes.
+	// From the server: the first byte is the share of its packets on this path
+	// that get lost, out of 255.
+	paths [3]byte
+	epoch uint32
 
 	receipt
 }
@@ -95,12 +100,13 @@ func (c codec) pack(path byte, seq uint16, n *note, data []byte) []byte {
 	rest := out[headerLen:]
 	if n != nil {
 		f := rest[:noteFields]
-		f[0], f[1], f[2] = n.flags, n.primary, n.secondary
-		binary.BigEndian.PutUint32(f[3:], n.epoch)
-		binary.BigEndian.PutUint16(f[7:], n.ack)
-		binary.BigEndian.PutUint16(f[9:], n.count)
-		binary.BigEndian.PutUint16(f[11:], n.hold)
-		binary.BigEndian.PutUint32(f[13:], n.at)
+		f[0] = n.flags
+		copy(f[1:4], n.paths[:])
+		binary.BigEndian.PutUint32(f[4:], n.epoch)
+		binary.BigEndian.PutUint16(f[8:], n.ack)
+		binary.BigEndian.PutUint16(f[10:], n.count)
+		binary.BigEndian.PutUint16(f[12:], n.hold)
+		binary.BigEndian.PutUint32(f[14:], n.at)
 		copy(rest[noteFields:], c.mac(out[:headerLen], f))
 		rest = rest[noteLen:]
 	}
@@ -126,27 +132,47 @@ func (c codec) unpack(d []byte) (h header, n *note, data []byte, ok bool) {
 		return h, nil, nil, false
 	}
 	n = &note{
-		flags: f[0], primary: f[1], secondary: f[2], epoch: binary.BigEndian.Uint32(f[3:]),
+		flags: f[0], paths: [3]byte(f[1:4]), epoch: binary.BigEndian.Uint32(f[4:]),
 		receipt: receipt{
-			ack: binary.BigEndian.Uint16(f[7:]), count: binary.BigEndian.Uint16(f[9:]),
-			hold: binary.BigEndian.Uint16(f[11:]), at: binary.BigEndian.Uint32(f[13:]),
+			ack: binary.BigEndian.Uint16(f[8:]), count: binary.BigEndian.Uint16(f[10:]),
+			hold: binary.BigEndian.Uint16(f[12:]), at: binary.BigEndian.Uint32(f[14:]),
 		},
 	}
 	return h, n, rest[noteLen:], true
 }
 
-// fanout picks which of the two chosen paths (primary first) get a datagram:
-// both if it is small, else the first that is not stuck.
-func fanout[T comparable](pair [2]T, stuck func(T) bool, size int) []T {
-	switch {
-	case pair[0] == pair[1]:
-		return pair[:1]
-	case size <= smallMax:
-		return pair[:]
-	case stuck(pair[0]) && !stuck(pair[1]):
-		return pair[1:]
+// spread decides which paths get each datagram.
+type spread struct{ small, large uint }
+
+// pick chooses from the first path and the two others. A small datagram goes to
+// the first and to one of the others, taking turns; so does one large one in
+// every sampled, to measure them when there is nothing small. The rest of the
+// large ones go to the first only, or past it if it is stuck.
+func pick[T comparable](s *spread, paths [3]T, stuck func(T) bool, size int) []T {
+	first, others := paths[0], paths[1:]
+	var turn uint
+	if size <= smallMax {
+		s.small++
+		turn = s.small
+	} else {
+		if stuck(first) {
+			for _, p := range others {
+				if p != first && !stuck(p) {
+					return []T{p}
+				}
+			}
+		}
+		if s.large++; s.large%sampled != 0 {
+			return []T{first}
+		}
+		turn = s.large / sampled
 	}
-	return pair[:1]
+	for i := range uint(2) {
+		if p := others[(turn+i)%2]; p != first {
+			return []T{first, p}
+		}
+	}
+	return []T{first}
 }
 
 // wireSize is roughly what a datagram of n bytes costs on the network.

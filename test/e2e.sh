@@ -108,7 +108,7 @@ echo "the client sent $N packets in an idle minute"
 
 echo "== 7. editing the config takes effect by itself"
 paths() { status_all | grep -cE '(direct|HK 1|SG 2)$'; }
-status_all() { status --all | sed -n '/lost\/late/,/^$/p'; }
+status_all() { status --all | sed -n '/score  delay/,/^$/p'; }
 [ "$(paths)" = 3 ] || fail "expected 3 paths before the edit"
 echo 'not json' >>"$D/c.json"
 sleep 8

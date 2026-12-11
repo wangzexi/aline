@@ -2,6 +2,7 @@ package relay
 
 import (
 	"net/netip"
+	"slices"
 	"time"
 )
 
@@ -18,7 +19,9 @@ type Server struct {
 	// the client's latest choice
 	heard  bool
 	epoch  uint32
-	active [2]byte
+	use    [3]byte
+	since  [maxPaths]time.Time // since when each has been one of those
+	spread spread
 }
 
 type serverPath struct {
@@ -49,8 +52,12 @@ func (s *Server) FromPeer(d []byte, from netip.AddrPort, now time.Time) {
 		p.addr = from
 		// a restarted client may count from lower than before: accept big jumps back
 		if !s.heard || n.epoch > s.epoch || s.epoch-n.epoch > 3600 {
-			s.heard, s.epoch = true, n.epoch
-			s.active = [2]byte{n.primary, n.secondary}
+			for _, id := range n.paths {
+				if !s.heard || !slices.Contains(s.use[:], id) {
+					s.since[id] = now
+				}
+			}
+			s.heard, s.epoch, s.use = true, n.epoch, n.paths
 		}
 	}
 	if p != nil {
@@ -64,10 +71,16 @@ func (s *Server) FromPeer(d []byte, from netip.AddrPort, now time.Time) {
 	}
 }
 
+// note starts a note to the client, which carries how much of what we send on
+// this path gets lost: only we can tell.
+func (p *serverPath) note() *note {
+	return &note{paths: [3]byte{byte(p.meter.loss*255 + 0.5)}}
+}
+
 // sendNote sends a receipt by itself.
 func (s *Server) sendNote(id byte, now time.Time) {
 	p := s.paths[id]
-	n := &note{}
+	n := p.note()
 	p.meter.report(n, now)
 	s.SendPeer(s.codec.pack(id, 0, n, nil), p.addr)
 }
@@ -78,14 +91,14 @@ func (s *Server) FromLocal(d []byte, now time.Time) {
 		return
 	}
 	stuck := func(id byte) bool { return s.paths[id] == nil || s.paths[id].meter.stalled(now) }
-	for _, id := range fanout(s.active, stuck, len(d)) {
+	for _, id := range pick(&s.spread, s.use, stuck, len(d)) {
 		p := s.paths[id]
 		if p == nil {
 			continue
 		}
 		var n *note
 		if p.meter.due(now) {
-			n = &note{}
+			n = p.note()
 			p.meter.report(n, now)
 		}
 		s.SendPeer(s.codec.pack(id, p.meter.send(now), n, d), p.addr)
@@ -103,8 +116,10 @@ func (s *Server) Tick(now time.Time) {
 	var queue time.Duration
 	known := false
 	if s.heard {
-		for _, id := range s.active {
-			if p := s.paths[id]; p != nil {
+		// one just connected has yet to see the link empty and would call a
+		// full one short
+		for i, id := range s.use {
+			if p := s.paths[id]; p != nil && (i == 0 || now.Sub(s.since[id]) >= time.Minute) {
 				if q, ok := p.meter.delay.queue(now); ok && (!known || q < queue) {
 					queue, known = q, true
 				}

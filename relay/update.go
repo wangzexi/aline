@@ -6,12 +6,12 @@ import (
 )
 
 // Changing the set of paths while running. A path that is taken away but in use
-// stays until another has proven itself, so nothing is interrupted.
+// stays until another has taken over, so nothing is interrupted.
 
 // SetPaths makes next the set of paths. Paths already known keep what has been
 // measured. Those left out are dropped once they are no longer used.
 func (c *Client) SetPaths(next []*Path, now time.Time) {
-	c.nextDraw, c.bag = now, nil // the new ones need not wait for their turn
+	c.bag = nil // the new ones need not wait for their turn
 	for _, p := range c.paths {
 		p.retired = !slices.Contains(next, p)
 	}
@@ -44,22 +44,10 @@ func (p *Path) drop() {
 	}
 }
 
-// retire moves off paths that were taken away, then drops them.
+// retire drops paths that were taken away, the lead once another has taken over.
 func (c *Client) retire(now time.Time) {
-	for i := range c.active {
-		// also fill the second place if there was only ever one path
-		if c.active[i].retired || (i == 1 && c.active[1] == c.active[0]) {
-			if spare := c.bestSpare(c.active[1-i], c.usable(now)); spare != nil {
-				why := "node removed"
-				if !c.active[i].retired {
-					why = "second path"
-				}
-				c.swap(i, spare, why, now)
-			}
-		}
-	}
 	c.paths = slices.DeleteFunc(c.paths, func(p *Path) bool {
-		if !p.retired || c.isActive(p) {
+		if !p.retired || p == c.lead {
 			return false
 		}
 		if p.connected {

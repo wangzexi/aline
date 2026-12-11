@@ -4,6 +4,12 @@ import "time"
 
 // meter is one end's view of one path, the same on the client and the server: what
 // became of the packets it sent, and what it owes the other end a receipt for.
+//
+// The score of a path is what a packet costs on it, in ms: the round trip if it
+// arrives, lostCost if it does not. About once a second the receipts since the
+// last time make one measurement, and the score is a moving average of those, so
+// a busy path and a quiet one can be compared. Going silent counts as a
+// measurement of nothing but loss.
 
 const (
 	receiptEvery = time.Second            // while data is arriving
@@ -14,21 +20,14 @@ const (
 	quietAfter = 2 * time.Second         // sent something, heard nothing: ask directly
 	stallAfter = 2500 * time.Millisecond // large datagrams go elsewhere
 	deadAfter  = 3500 * time.Millisecond // give up on the path
-	lateAfter  = 200 * time.Millisecond  // a round trip slower than this is as bad as a loss
 
-	keepAge     = 15 * time.Minute
-	keepSamples = 120
-	logSize     = 8192 // packets remembered; at 12 Mbit/s that is 7 seconds
+	lostCost   = 1000                   // what a lost packet scores, in ms
+	scoreEvery = 900 * time.Millisecond // between measurements
+	weight     = 0.05                   // of each new one in the average,
+	settled    = 20                     // after the first this many, which count alike
+
+	logSize = 8192 // packets remembered; at 12 Mbit/s that is 7 seconds
 )
-
-const noReply = time.Duration(-1)
-
-// sample is what one receipt (or the lack of one) says.
-type sample struct {
-	at         time.Time
-	rtt        time.Duration // noReply if there was none
-	sent, lost int
-}
 
 type stamp struct {
 	seq uint16
@@ -37,15 +36,26 @@ type stamp struct {
 
 type meter struct {
 	// sending
-	next    uint16
-	log     []stamp   // when recent packets left, by number
-	waiting time.Time // when the oldest unanswered packet left; zero if none
-	heard   time.Time // when the last receipt arrived
-	failed  bool      // gave up waiting, nothing heard since
-	acked   receipt   // the last receipt
-	ackedAt int64     // when the packet it named left
-	samples []sample  // oldest first
-	delay   delayTrack
+	next     uint16
+	log      []stamp   // when recent packets left, by number
+	waiting  time.Time // when the oldest unanswered packet left; zero if none
+	heard    time.Time // when the last receipt arrived
+	silences int       // times in a row we gave up waiting
+	acked    receipt   // the last receipt
+	ackedAt  int64     // when the packet it named left
+	delay    delayTrack
+
+	// receipts since the last measurement
+	sent, lost, replies int
+	trips               time.Duration
+	measured            time.Time
+
+	// the averages
+	n     int     // measurements so far
+	score float64 // lower is better
+	rtt   float64 // ms
+	loss  float64 // share of packets, both ways
+	down  float64 // share lost coming back, as the other end tells it
 
 	// receiving
 	count      uint16
@@ -130,22 +140,39 @@ func (m *meter) acknowledge(r receipt, now time.Time) {
 			lost = sent - got
 		}
 	}
-	m.acked, m.ackedAt, m.heard, m.failed = r, s.at, now, false
+	m.acked, m.ackedAt, m.heard, m.silences = r, s.at, now, 0
 	m.waiting = time.Time{}
 	if after := r.ack + 1; after != m.next {
 		m.waiting = time.Unix(0, m.log[int(after)%logSize].at)
 	}
-	m.add(sample{now, rtt, sent, lost})
+	m.sent, m.lost, m.replies, m.trips = m.sent+sent, m.lost+lost, m.replies+1, m.trips+rtt
+	if now.Sub(m.measured) >= scoreEvery {
+		m.measure(now)
+	}
 	// one-way delay, off by the difference between the two clocks
 	oneWay := int32(r.at - uint32(s.at/int64(time.Millisecond)))
 	m.delay.add(time.Duration(oneWay)*time.Millisecond, now)
 }
 
-func (m *meter) add(s sample) {
-	m.samples = append(m.samples, s)
-	for len(m.samples) > keepSamples || s.at.Sub(m.samples[0].at) > keepAge {
-		m.samples = m.samples[1:]
+// measure turns the receipts since last time into one measurement.
+func (m *meter) measure(now time.Time) {
+	trip := float64(m.trips.Microseconds()) / 1000 / float64(m.replies)
+	loss := 1 - (1-float64(m.lost)/float64(m.sent))*(1-m.down)
+	if m.rtt == 0 {
+		m.rtt = trip
 	}
+	a := m.average((1-loss)*trip+loss*lostCost, loss)
+	m.rtt += a * (trip - m.rtt)
+	m.sent, m.lost, m.replies, m.trips, m.measured = 0, 0, 0, 0, now
+}
+
+// average takes one measurement into the score, and returns the weight it had.
+func (m *meter) average(score, loss float64) float64 {
+	m.n++
+	a := max(weight, 1/float64(m.n))
+	m.score += a * (score - m.score)
+	m.loss += a * (loss - m.loss)
+	return a
 }
 
 // silent is how long we have been waiting for an answer.
@@ -161,7 +188,8 @@ func (m *meter) stalled(now time.Time) bool { return m.silent(now) > stallAfter 
 // giveUp writes off an answer that is not coming.
 func (m *meter) giveUp(now time.Time) {
 	if m.silent(now) > deadAfter {
-		m.add(sample{now, noReply, 1, 1})
-		m.waiting, m.failed = time.Time{}, true
+		m.average(lostCost, 1)
+		m.waiting = time.Time{}
+		m.silences++
 	}
 }

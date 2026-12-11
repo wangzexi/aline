@@ -12,7 +12,6 @@ import (
 // Node is one proxy server.
 type Node struct {
 	Name     string
-	Host     string
 	outbound map[string]any // a sing-box outbound, without its tag
 }
 
@@ -51,7 +50,7 @@ func ParseNodes(data []byte) ([]Node, error) {
 			name = kind + " " + server
 		}
 		delete(o, "tag")
-		nodes = append(nodes, Node{Name: name, Host: server, outbound: o})
+		nodes = append(nodes, Node{Name: name, outbound: o})
 	}
 	return nodes, nil
 }

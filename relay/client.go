@@ -3,6 +3,7 @@ package relay
 import (
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"time"
 )
 
@@ -15,17 +16,18 @@ type Client struct {
 	codec    codec
 	paths    []*Path
 	nextID   byte
-	active   [2]*Path // primary and secondary; the same twice if there is only one path
+	lead     *Path    // carries everything
+	use      [3]*Path // the lead and the two that share the second copy
+	spread   spread
 	epoch    uint32
 	announce bool // the choice changed and the server has not been told
 	rate     autoRate
 
-	start, nextRound, nextSearch, nextRebalance time.Time
-	nextDraw, lastSwap                          time.Time
-	rng                                         *rand.Rand
-	bag                                         []*Path // those still to be drawn this time round
-	streak                                      int     // rebalance rounds in a row that found something better
-	swaps                                       []string
+	nextRound, nextSearch time.Time
+	switched, evicted     time.Time // when the lead last changed, and the last path made way
+	rng                   *rand.Rand
+	bag                   []*Path // those still to be drawn this time round
+	swaps                 []string
 }
 
 // NewClient needs at least one path and keeps at most 256.
@@ -37,23 +39,22 @@ func NewClient(key []byte, paths []*Path, now time.Time) (*Client, error) {
 		Deliver: func([]byte) {}, OnLimit: func(float64) {}, Logf: func(string, ...any) {},
 		codec: codec{key},
 		epoch: uint32(now.Unix()), announce: true,
-		start: now, nextRebalance: now.Add(5 * time.Second), nextDraw: now.Add(drawEvery),
 		rng: rand.New(rand.NewPCG(uint64(now.UnixNano()), 0)),
 	}
 	for _, p := range paths {
 		c.add(p)
 	}
-	c.active = [2]*Path{c.paths[0], c.paths[min(1, len(c.paths)-1)]}
-	for _, p := range c.active {
-		if !p.connected {
-			c.open(p, now)
-		}
+	c.lead = c.paths[0]
+	c.use = [3]*Path{c.lead, c.lead, c.lead}
+	// the first two straight away; the rest of the pool is drawn
+	for _, p := range c.paths[:min(2, len(c.paths))] {
+		c.open(p, now)
 	}
 	return c, nil
 }
 
 func (c *Client) newNote() *note {
-	return &note{primary: c.active[0].id, secondary: c.active[1].id, epoch: c.epoch}
+	return &note{paths: [3]byte{c.use[0].id, c.use[1].id, c.use[2].id}, epoch: c.epoch}
 }
 
 // repeatNote is how often data carries a note even with no receipt due: it
@@ -63,7 +64,7 @@ const repeatNote = 5 * time.Second
 // FromLocal sends one datagram from the local WireGuard to the server.
 func (c *Client) FromLocal(d []byte, now time.Time) {
 	stuck := func(p *Path) bool { return p.meter.stalled(now) }
-	for _, p := range fanout(c.active, stuck, len(d)) {
+	for _, p := range pick(&c.spread, c.use, stuck, len(d)) {
 		var n *note
 		if p.meter.due(now) || now.Sub(p.noted) >= repeatNote {
 			n = c.newNote()
@@ -95,6 +96,9 @@ func (c *Client) FromPath(p *Path, d []byte, now time.Time) {
 		return
 	}
 	if p.connected {
+		if n != nil {
+			p.meter.down = float64(n.paths[0]) / 255
+		}
 		p.meter.take(h, n, now)
 	}
 	if h.typ != typeNote {
@@ -105,24 +109,24 @@ func (c *Client) FromPath(p *Path, d []byte, now time.Time) {
 // Tick drives receipts, probing, path choice and pacing; call it every 20 ms or so.
 func (c *Client) Tick(now time.Time) {
 	for _, p := range c.paths {
-		if !c.isActive(p) {
+		if p != c.lead {
 			p.meter.giveUp(now)
 		}
 	}
-	c.order(now)
-	c.replaceDead(now)
+	c.choose(now)
 	c.retire(now)
 	c.manage(now)
-	if !now.Before(c.nextRebalance) {
-		c.nextRebalance = now.Add(5 * time.Second)
-		c.rebalance(now)
+	if use := c.share(); use != c.use {
+		c.use = use
+		c.changed(now)
 	}
 	c.probe(now)
 	if c.announce {
 		c.announce = false
-		c.sendNote(c.active[0], false, now)
-		if c.active[1] != c.active[0] {
-			c.sendNote(c.active[1], false, now)
+		for i, p := range c.use {
+			if !slices.Contains(c.use[:i], p) {
+				c.sendNote(p, false, now)
+			}
 		}
 	}
 	// receipts that found no data to ride on
@@ -136,10 +140,20 @@ func (c *Client) Tick(now time.Time) {
 	}
 }
 
+// changed marks a new choice, so the server takes it over older ones.
+func (c *Client) changed(now time.Time) {
+	c.epoch = max(c.epoch+1, uint32(now.Unix()))
+	c.announce = true
+}
+
 // queue is the queueing delay on the way to the server. A full link delays every
-// path alike, so taking the smaller of the two filters out a single bad path.
+// path alike, so taking the smallest filters out a single bad path. One just
+// connected has yet to see the link empty and would call a full one short.
 func (c *Client) queue(now time.Time) (best time.Duration, found bool) {
-	for _, p := range c.active {
+	for _, p := range c.pool() {
+		if p != c.lead && now.Sub(p.since) < fresh {
+			continue
+		}
 		if q, ok := p.meter.delay.queue(now); ok && (!found || q < best) {
 			best, found = q, true
 		}

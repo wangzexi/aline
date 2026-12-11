@@ -26,7 +26,7 @@ type pathSet struct {
 
 func newPathSet(ctx context.Context, server string, receive func(*relay.Path, []byte)) *pathSet {
 	s := &pathSet{ctx: ctx, server: server, receive: receive, nodes: map[string]*relay.Path{}}
-	s.direct = s.start("direct", "direct", func(ctx context.Context) (net.Conn, error) {
+	s.direct = s.start("direct", func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "udp4", server)
 	}, func() {})
 	return s
@@ -34,10 +34,10 @@ func newPathSet(ctx context.Context, server string, receive func(*relay.Path, []
 
 // start makes a path. It is connected only between Open and Close, which the relay
 // calls, with Send and Ready, under its lock.
-func (s *pathSet) start(name, entry string, dial dialFunc, drop func()) *relay.Path {
+func (s *pathSet) start(name string, dial dialFunc, drop func()) *relay.Path {
 	var l *link // nil while not connected
 	var cancel context.CancelFunc
-	p := &relay.Path{Name: name, Entry: entry, Drop: drop}
+	p := &relay.Path{Name: name, Drop: drop}
 	p.Open = func() {
 		var ctx context.Context
 		ctx, cancel = context.WithCancel(s.ctx)
@@ -82,12 +82,8 @@ func (s *pathSet) update(nodes []proxy.Node) ([]*relay.Path, error) {
 				go stop()
 			}
 		}
-		entries := map[string]string{}
 		for i, n := range added {
-			if entries[n.Host] == "" {
-				entries[n.Host] = entryAddress(n.Host)
-			}
-			s.nodes[n.Key()] = s.start(n.Name, entries[n.Host], func(ctx context.Context) (net.Conn, error) {
+			s.nodes[n.Key()] = s.start(n.Name, func(ctx context.Context) (net.Conn, error) {
 				return dialer.DialUDP(ctx, i, s.server)
 			}, release)
 		}
@@ -105,13 +101,4 @@ func (s *pathSet) update(nodes []proxy.Node) ([]*relay.Path, error) {
 		}
 	}
 	return paths, nil
-}
-
-// entryAddress is what paths through the same front door have in common.
-func entryAddress(host string) string {
-	if ips, err := net.LookupHost(host); err == nil {
-		slices.Sort(ips)
-		return ips[0]
-	}
-	return host
 }

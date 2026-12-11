@@ -56,17 +56,17 @@ func cmdStatus(args []string) error {
 }
 
 func printStatus(s relay.Status, all bool) {
-	fmt.Printf("using        %s + %s\n", s.Primary, s.Secondary)
+	fmt.Printf("using        %s\n", s.Using)
 	if s.SendLimit > 0 {
 		fmt.Printf("send limit   %.1f Mbit/s, found automatically\n\n", s.SendLimit/1e6)
 	} else {
 		fmt.Print("send limit   none yet; it appears once the link has been full\n\n")
 	}
 
-	// paths in use first, then the other connected ones, the most reliable first
+	// the one in use first, then the other connected ones, best score first
 	rank := func(p relay.PathStatus) int {
 		switch {
-		case p.Active:
+		case p.Lead:
 			return 0
 		case p.Open:
 			return 1
@@ -74,7 +74,7 @@ func printStatus(s relay.Status, all bool) {
 		return 2
 	}
 	slices.SortStableFunc(s.Paths, func(a, b relay.PathStatus) int {
-		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a.Bad, b.Bad), cmp.Compare(a.RTT, b.RTT))
+		return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a.Score, b.Score))
 	})
 	open := 0
 	for _, p := range s.Paths {
@@ -86,19 +86,19 @@ func printStatus(s relay.Status, all bool) {
 	if !all {
 		s.Paths = s.Paths[:open]
 	}
-	fmt.Println("   delay  lost/late  path")
+	fmt.Println("   score  delay   lost  path   (lower score is better)")
 	for _, p := range s.Paths {
-		mark, delay, bad := " ", "     -", "     -"
-		if p.Active {
+		mark, score, delay, loss := " ", "    -", "     -", "    -"
+		if p.Lead {
 			mark = "*"
 		}
-		if p.Open && p.RTT > 0 || p.Open && p.Bad < 100 {
-			delay, bad = fmt.Sprintf("%4dms", p.RTT), fmt.Sprintf("%5.1f%%", p.Bad)
+		if p.Score > 0 {
+			score, delay, loss = fmt.Sprintf("%5d", p.Score), fmt.Sprintf("%4dms", p.RTT), fmt.Sprintf("%4.1f%%", p.Loss)
 		}
-		fmt.Printf(" %s %s    %s  %s\n", mark, delay, bad, p.Name)
+		fmt.Printf(" %s %s %s  %5s  %s\n", mark, score, delay, loss, p.Name)
 	}
 	if !all && total > open {
-		fmt.Printf("   and %d more, two of them tried every minute (--all lists them)\n", total-open)
+		fmt.Printf("   and %d more, tried one at a time (--all lists them)\n", total-open)
 	}
 	if n := len(s.Swaps); n > 0 {
 		fmt.Println("\nrecent changes")
